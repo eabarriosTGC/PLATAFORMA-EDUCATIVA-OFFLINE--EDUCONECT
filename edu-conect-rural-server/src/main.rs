@@ -119,6 +119,12 @@ fn err_500(m: &str) -> (StatusCode, Json<ApiError>) {
 fn error_response(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<ApiError>) {
     (code, Json(ApiError { error: msg.into() }))
 }
+/// Mensaje del limitador de login.
+///
+/// El mismo texto para `/admin/login` y `/api/login`: el motivo del 429 no
+/// cambia según quién esté intentando entrar (T11).
+const MSG_DEMASIADOS_INTENTOS: &str = "Demasiados intentos. Espera 1 minuto y vuelve a intentar.";
+
 fn map_db_error(err: DbError) -> (StatusCode, Json<ApiError>) {
     match &err {
         DbError::NoEncontrado(msg) => error_response(StatusCode::NOT_FOUND, msg),
@@ -477,7 +483,10 @@ fn app(state: AppState) -> Router {
                 .layer(auth::RolLayer::new(auth::Ambito::Profesor))
                 .layer(auth::AuthLayer::new(state.db.jwt_secret.clone())),
         )
-        // ── Admin: /admin/login es PÚBLICO; el resto va DENTRO del nest protegido ──
+        // ── Admin: `/admin/login` es PÚBLICO; el resto va DENTRO del nest ──
+        // `/admin/login` es una ruta **hermana** del nest, registrada en este
+        // router externo: las capas del nest no la alcanzan, así que sigue
+        // siendo la puerta pública que emite el token del admin.
         .route("/admin/login", post(admin_login))
         .nest(
             "/admin",
@@ -485,13 +494,10 @@ fn app(state: AppState) -> Router {
                 .route("/dashboard", get(admin_dashboard))
                 .route("/estadisticas", get(admin_estadisticas))
                 // S1: el admin del dispositivo crea las cuentas de docente.
-                // La guardia solo cubre esta sección: el resto de `/admin` sigue
-                // con la misma autorización que antes.
                 .nest(
                     "/usuarios",
                     Router::new()
-                        .route("/", get(admin_listar_docentes).post(admin_crear_docente))
-                        .layer(auth::RolLayer::new(auth::Ambito::Admin)),
+                        .route("/", get(admin_listar_docentes).post(admin_crear_docente)),
                 )
                 .nest(
                     "/contenido",
@@ -505,6 +511,11 @@ fn app(state: AppState) -> Router {
                         // Límite de 100MB para uploads (ajustar si la SD lo permite)
                         .layer(axum::extract::DefaultBodyLimit::max(100 * 1024 * 1024)),
                 )
+                // T10: TODO `/admin/*` es del admin del dispositivo. La guardia
+                // va en la cabeza del nest, así que cubre también las secciones
+                // que se añadan después: un docente no hereda poderes de admin
+                // por olvidarse de una capa.
+                .layer(auth::RolLayer::new(auth::Ambito::Admin))
                 .layer(auth::AuthLayer::new(state.db.jwt_secret.clone())),
         )        // ── Wikipedia offline: rutas siempre presentes, handler según feature ──
         .merge(zim_routes)
@@ -1674,6 +1685,10 @@ async fn generar_thumbnails_lote(
 ///
 /// El rol lo fija la ruta, nunca el cuerpo: `estudiante` y `creado_por = NULL`
 /// (se registró solo). Un docente crea estudiantes por la ruta del profesor.
+///
+/// Sin limitador **a propósito**: T11 limita sólo el login. Poner un límite al
+/// auto-registro es una decisión aparte (un aula entera se registra desde la
+/// misma IP de la escuela y el límite la dejaría fuera).
 async fn registrar_estudiante(
     State(state): State<AppState>,
     Json(payload): Json<NuevoUsuario>,
@@ -1689,10 +1704,21 @@ async fn registrar_estudiante(
 ///
 /// Emite un JWT con `sub = usuario` y `rol`. El token del admin del dispositivo
 /// sale de `/admin/login`, que no cambia.
+///
+/// T11: comparte el limitador de `/admin/login` —mismo objeto, mismo ámbito por
+/// IP y misma ventana de 5 por minuto— porque aquí la contraseña la elige un
+/// niño o su docente y sin límite es adivinable por fuerza bruta.
 async fn login_usuario(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(payload): Json<LoginPayload>,
 ) -> Result<Json<LoginResponse>, (StatusCode, Json<ApiError>)> {
+    let ip = addr.ip().to_string();
+    if !state.login_limiter.check(&ip).await {
+        tracing::warn!("Rate limit excedido para IP {} en /api/login", ip);
+        return Err(err_429(MSG_DEMASIADOS_INTENTOS));
+    }
+
     let cuenta = state
         .db
         .autenticar_usuario(&payload.usuario, &payload.password)
@@ -1780,9 +1806,7 @@ async fn admin_login(
     let ip = addr.ip().to_string();
     if !state.login_limiter.check(&ip).await {
         tracing::warn!("Rate limit excedido para IP {}", ip);
-        return Err(err_429(
-            "Demasiados intentos. Espera 1 minuto y vuelve a intentar.",
-        ));
+        return Err(err_429(MSG_DEMASIADOS_INTENTOS));
     }
 
     if payload.usuario.trim().is_empty() {
@@ -2636,6 +2660,20 @@ impl AppState {
     }
 }
 
+/// Dirección de cliente distinta en cada petición de test.
+///
+/// `/api/login` y `/admin/login` comparten un limitador de 5 intentos por IP
+/// (T11). Si todas las peticiones de los tests salieran de la misma IP, un test
+/// con varias altas agotaría el límite y fallaría por un motivo ajeno a lo que
+/// prueba. Cada petición de los helpers sale de una IP única; los tests del
+/// límite usan una IP fija a propósito para agotarlo.
+#[cfg(all(test, not(feature = "zim")))]
+fn ip_de_prueba() -> SocketAddr {
+    static SIGUIENTE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
+    let n = SIGUIENTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SocketAddr::from(([10, 77, (n >> 8) as u8, n as u8], 40000))
+}
+
 #[cfg(all(test, not(feature = "zim")))]
 mod http_degradacion {
     use super::*;
@@ -2780,6 +2818,9 @@ mod http_usuarios {
         let mut builder = Request::builder()
             .method(metodo)
             .uri(uri)
+            // `/api/login` limita por IP (T11): cada petición de test sale de una
+            // IP distinta para no agotar el límite por accidente.
+            .extension(ConnectInfo(ip_de_prueba()))
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(t) = token {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -3338,6 +3379,9 @@ mod http_intentos {
         let mut builder = Request::builder()
             .method(metodo)
             .uri(uri)
+            // `/api/login` limita por IP (T11): cada petición de test sale de una
+            // IP distinta para no agotar el límite por accidente.
+            .extension(ConnectInfo(ip_de_prueba()))
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(t) = token {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -3934,6 +3978,428 @@ mod http_intentos {
             "el rechazo no deja un intento nuevo"
         );
         assert_eq!(filas_intentos(&db), 2, "la tabla entera queda igual");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+// ══════════════════════════════════════════════
+//  Tests HTTP del alcance de `/admin` (T10)
+// ══════════════════════════════════════════════
+
+#[cfg(all(test, not(feature = "zim")))]
+mod http_admin_alcance {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use tower::ServiceExt;
+
+    /// Texto exacto de la guardia de rol (`auth::RolMiddleware`).
+    const MENSAJE_403: &str = "Este rol no tiene acceso a esta sección";
+    /// Contraseña del admin del dispositivo que siembra `AppState::for_test`.
+    const PASSWORD_ADMIN: &str = "test-password-segura-1234";
+
+    /// Ejercita el router real: (estado, cuerpo crudo).
+    async fn pedir(
+        router: &Router,
+        metodo: &str,
+        uri: &str,
+        token: Option<&str>,
+        cuerpo: Option<serde_json::Value>,
+    ) -> (StatusCode, String) {
+        let mut builder = Request::builder()
+            .method(metodo)
+            .uri(uri)
+            .extension(ConnectInfo(ip_de_prueba()))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(t) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        let request = match cuerpo {
+            Some(json) => builder.body(Body::from(json.to_string())),
+            None => builder.body(Body::empty()),
+        }
+        .expect("peticion HTTP construible");
+
+        let respuesta = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("el router debe responder");
+        let estado = respuesta.status();
+        let bytes = axum::body::to_bytes(respuesta.into_body(), usize::MAX)
+            .await
+            .expect("cuerpo legible");
+        (estado, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn como_json(cuerpo: &str) -> serde_json::Value {
+        serde_json::from_str(cuerpo).unwrap_or_else(|e| panic!("JSON invalido: {cuerpo} ({e})"))
+    }
+
+    /// Token del admin del dispositivo, como lo emite `/admin/login` (sin rol).
+    fn token_admin(state: &AppState) -> String {
+        auth::create_token("admin", &state.db.jwt_secret).expect("token de admin")
+    }
+
+    /// Login contra `usuarios` (`/api/login`): devuelve el token emitido.
+    async fn entrar(router: &Router, usuario: &str, password: &str) -> String {
+        let (estado, cuerpo) = pedir(
+            router,
+            "POST",
+            "/api/login",
+            None,
+            Some(serde_json::json!({ "usuario": usuario, "password": password })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "login de {usuario}: {cuerpo}");
+        como_json(&cuerpo)["token"]
+            .as_str()
+            .expect("token en la respuesta de login")
+            .to_string()
+    }
+
+    /// Alta de docente por el admin (S1) y su token de `/api/login`.
+    async fn alta_docente(router: &Router, admin: &str, usuario: &str) -> String {
+        let (estado, cuerpo) = pedir(
+            router,
+            "POST",
+            "/admin/usuarios",
+            Some(admin),
+            Some(serde_json::json!({
+                "usuario": usuario, "nombre": "Profe Uno", "password": "clave-docente"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "alta de {usuario}: {cuerpo}");
+        entrar(router, usuario, "clave-docente").await
+    }
+
+    /// Auto-registro de un estudiante (S3) y su token de `/api/login`.
+    async fn alta_estudiante(router: &Router, usuario: &str) -> String {
+        let (estado, cuerpo) = pedir(
+            router,
+            "POST",
+            "/api/usuarios",
+            None,
+            Some(serde_json::json!({
+                "usuario": usuario, "nombre": "Ana Perez", "password": "clave-nino"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "alta de {usuario}: {cuerpo}");
+        entrar(router, usuario, "clave-nino").await
+    }
+
+    #[tokio::test]
+    async fn docente_y_estudiante_no_entran_a_ninguna_ruta_admin() {
+        // T10: la guardia cubre TODO `/admin/*`, no solo `/admin/usuarios`.
+        // S1: el admin del dispositivo es el único que administra el panel.
+        let (state, dir) = AppState::for_test("admin-alcance-403");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let docente = alta_docente(&router, &admin, "profe").await;
+        let estudiante = alta_estudiante(&router, "ana").await;
+
+        // Lectura: ninguna sección del panel queda abierta a otro rol.
+        for token in [&docente, &estudiante] {
+            for uri in [
+                "/admin/estadisticas",
+                "/admin/dashboard",
+                "/admin/usuarios",
+                "/admin/contenido/status",
+            ] {
+                let (estado, cuerpo) = pedir(&router, "GET", uri, Some(token), None).await;
+                assert_eq!(
+                    estado,
+                    StatusCode::FORBIDDEN,
+                    "{uri} debe cerrarse a este rol (recibido {estado}): {cuerpo}"
+                );
+                assert_eq!(como_json(&cuerpo)["error"], MENSAJE_403, "{uri}: {cuerpo}");
+            }
+        }
+
+        // Escritura: un docente tampoco da de alta docentes, y no deja filas.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/admin/usuarios",
+            Some(&docente),
+            Some(serde_json::json!({
+                "usuario": "colado", "nombre": "Colado", "password": "clave3"
+            })),
+        )
+        .await;
+        assert_eq!(
+            estado,
+            StatusCode::FORBIDDEN,
+            "un docente no crea docentes: {cuerpo}"
+        );
+        assert_eq!(
+            db.listar_usuarios_por_rol(Rol::Docente).unwrap().len(),
+            1,
+            "el rechazo no crea filas"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn el_token_de_admin_sin_rol_sigue_entrando_a_todo_admin() {
+        // T10 diferencial: los tokens que emite `/admin/login` (`rol = None`) no
+        // pierden ni una ruta. Una regresión aquí deja al admin fuera del panel.
+        let (state, dir) = AppState::for_test("admin-alcance-preserva");
+        let db = state.db.clone();
+        let secret = state.db.jwt_secret.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let claims = auth::decode_token(&admin, &secret).expect("el token del admin se decodifica");
+        assert_eq!(claims.rol, None, "el token del admin no lleva rol");
+
+        for uri in [
+            "/admin/dashboard",
+            "/admin/estadisticas",
+            "/admin/usuarios",
+            "/admin/contenido/status",
+        ] {
+            let (estado, cuerpo) = pedir(&router, "GET", uri, Some(&admin), None).await;
+            assert_eq!(
+                estado,
+                StatusCode::OK,
+                "{uri} debe seguir abierta al admin: {cuerpo}"
+            );
+        }
+
+        // Y sigue pudiendo crear docentes (escritura del panel).
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/admin/usuarios",
+            Some(&admin),
+            Some(serde_json::json!({
+                "usuario": "profe", "nombre": "Profe Uno", "password": "clave1"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "cuerpo: {cuerpo}");
+        assert_eq!(db.listar_usuarios_por_rol(Rol::Docente).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn admin_login_sigue_siendo_publico_y_su_token_abre_admin() {
+        // T10: la guardia nueva no cubre `/admin/login`. Es la puerta que emite
+        // el token del admin, así que no puede exigir token.
+        let (state, dir) = AppState::for_test("admin-login-publico");
+        let secret = state.db.jwt_secret.clone();
+        let router = app(state);
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/admin/login",
+            None,
+            Some(serde_json::json!({ "usuario": "admin", "password": PASSWORD_ADMIN })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "sin token: {cuerpo}");
+        let json = como_json(&cuerpo);
+        assert_eq!(json["rol"], "admin");
+        let token = json["token"].as_str().expect("token").to_string();
+
+        let claims = auth::decode_token(&token, &secret).expect("el token emitido se decodifica");
+        assert_eq!(claims.sub, "admin");
+        assert_eq!(claims.rol, None, "el token del admin sigue sin rol");
+
+        // Ese token atraviesa la guardia del nest.
+        let (estado, cuerpo) =
+            pedir(&router, "GET", "/admin/estadisticas", Some(&token), None).await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "el token emitido abre /admin/estadisticas: {cuerpo}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+// ══════════════════════════════════════════════
+//  Tests HTTP del límite de `POST /api/login` (T11)
+// ══════════════════════════════════════════════
+
+#[cfg(all(test, not(feature = "zim")))]
+mod http_login_limite {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use tower::ServiceExt;
+
+    /// Mismo texto que devuelve `/admin/login` al exceder el límite.
+    const MSG_LIMITE: &str = "Demasiados intentos. Espera 1 minuto y vuelve a intentar.";
+    /// Contraseña de la cuenta que crea el auto-registro de prueba.
+    const CLAVE: &str = "clave-nino";
+    /// Mismo límite que `/admin/login`: 5 intentos por minuto e IP.
+    const LIMITE: usize = 5;
+
+    /// Una petición de login desde una IP concreta: (estado, cuerpo crudo).
+    async fn login(
+        router: &Router,
+        ip: &str,
+        usuario: &str,
+        password: &str,
+    ) -> (StatusCode, String) {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/login")
+            .extension(ConnectInfo(ip.parse::<SocketAddr>().expect("IP de test")))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "usuario": usuario, "password": password }).to_string(),
+            ))
+            .expect("peticion HTTP construible");
+
+        let respuesta = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("el router debe responder");
+        let estado = respuesta.status();
+        let bytes = axum::body::to_bytes(respuesta.into_body(), usize::MAX)
+            .await
+            .expect("cuerpo legible");
+        (estado, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn como_json(cuerpo: &str) -> serde_json::Value {
+        serde_json::from_str(cuerpo).unwrap_or_else(|e| panic!("JSON invalido: {cuerpo} ({e})"))
+    }
+
+    /// Router con un alumno ya registrado: el alta no está limitada a propósito.
+    ///
+    /// Devuelve también el secreto JWT para decodificar los tokens emitidos.
+    async fn con_alumno(tag: &str) -> (Router, String, PathBuf) {
+        let (state, dir) = AppState::for_test(tag);
+        let secret = state.db.jwt_secret.clone();
+        let router = app(state);
+
+        let peticion = Request::builder()
+            .method("POST")
+            .uri("/api/usuarios")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "usuario": "ana", "nombre": "Ana Perez", "password": CLAVE
+                })
+                .to_string(),
+            ))
+            .expect("peticion HTTP construible");
+        let respuesta = router
+            .clone()
+            .oneshot(peticion)
+            .await
+            .expect("el router debe responder");
+        assert_eq!(respuesta.status(), StatusCode::CREATED);
+
+        (router, secret, dir)
+    }
+
+    #[tokio::test]
+    async fn un_login_correcto_sigue_funcionando() {
+        // T11: el limitador no puede cerrar la puerta normal del alumno.
+        let (router, secret, dir) = con_alumno("login-limite-normal").await;
+
+        let (estado, cuerpo) = login(&router, "10.42.0.1:5555", "ana", CLAVE).await;
+        assert_eq!(estado, StatusCode::OK, "un login normal entra: {cuerpo}");
+        let json = como_json(&cuerpo);
+        assert_eq!(json["usuario"], "ana");
+        assert_eq!(json["rol"], "estudiante");
+        let token = json["token"].as_str().expect("token en la respuesta");
+        assert_eq!(
+            auth::decode_token(token, &secret)
+                .expect("el token se decodifica")
+                .rol
+                .as_deref(),
+            Some("estudiante")
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn se_bloquea_la_ip_tras_exceder_el_limite_y_no_a_las_demas() {
+        // T11: mismo limitador, mismo ámbito (por IP) y misma ventana que
+        // `/admin/login`. El bloqueo es de la IP, no de la cuenta ni del equipo.
+        let (router, _secret, dir) = con_alumno("login-limite-excedido").await;
+        const IP: &str = "10.42.1.7:5555";
+        const OTRA_IP: &str = "10.42.1.8:5555";
+
+        // Los 5 intentos dentro del límite pasan; el 5º es el último que cuenta.
+        for intento in 1..=LIMITE {
+            let (estado, cuerpo) = login(&router, IP, "ana", CLAVE).await;
+            assert_eq!(
+                estado,
+                StatusCode::OK,
+                "intento {intento} dentro del límite: {cuerpo}"
+            );
+        }
+
+        // El siguiente, con la contraseña correcta, se rechaza por IP.
+        let (estado, cuerpo) = login(&router, IP, "ana", CLAVE).await;
+        assert_eq!(
+            estado,
+            StatusCode::TOO_MANY_REQUESTS,
+            "el sexto intento debe ser 429: {cuerpo}"
+        );
+        assert_eq!(
+            como_json(&cuerpo)["error"],
+            MSG_LIMITE,
+            "mensaje en español, igual al de /admin/login: {cuerpo}"
+        );
+        assert!(
+            !cuerpo.contains("token"),
+            "el 429 no emite token: {cuerpo}"
+        );
+
+        // Otra IP entra sin problemas: el ámbito es la IP, no la cuenta.
+        let (estado, cuerpo) = login(&router, OTRA_IP, "ana", CLAVE).await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "otra IP no queda bloqueada: {cuerpo}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn las_claves_equivocadas_tambien_cuentan_para_el_limite() {
+        // T11: el riesgo real es adivinar la clave de un niño por fuerza bruta.
+        // Un intento fallido consume cupo igual que uno correcto.
+        let (router, _secret, dir) = con_alumno("login-limite-fallidos").await;
+        const IP: &str = "10.42.2.9:5555";
+
+        for intento in 1..=LIMITE {
+            let (estado, cuerpo) = login(&router, IP, "ana", "clave-equivocada").await;
+            assert_eq!(
+                estado,
+                StatusCode::UNAUTHORIZED,
+                "intento fallido {intento}: {cuerpo}"
+            );
+        }
+
+        // Con el cupo agotado, ni la contraseña correcta pasa.
+        let (estado, cuerpo) = login(&router, IP, "ana", CLAVE).await;
+        assert_eq!(
+            estado,
+            StatusCode::TOO_MANY_REQUESTS,
+            "el cupo agotado bloquea incluso la clave correcta: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["error"], MSG_LIMITE);
 
         let _ = std::fs::remove_dir_all(dir);
     }

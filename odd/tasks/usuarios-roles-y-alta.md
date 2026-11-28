@@ -72,6 +72,14 @@ El alumno entra con esa clave y la cambia.
 al cambiarla la marca se apaga.
 > «entonces el estudiante podrá iniciar sesión y cambiar su contraseña como le parezca» (`L8`)
 
+**S13.** Un intento se persiste **sólo si el alumno está autenticado**. El `POST /api/quizzes/{id}/responder`
+exige token; un token de admin califica pero no persiste (`persistido: false`). Reenviar la misma
+`clave_idempotencia` devuelve el intento ya guardado, no crea otro.
+
+**S14.** El alumno tiene login y registro en el dashboard vanilla. El token vive en `sessionStorage`: al
+cerrar la pestaña la sesión muere, porque la tablet es compartida. La identidad que muestra la pantalla sale
+del login, no del nombre libre de `localStorage`.
+
 ### Notas de diseño que estas specs obligan
 
 - **`usuario` es inmutable para todos**, incluido el admin. Cambiarlo es cambiar de persona: los intentos
@@ -193,3 +201,25 @@ identidades de alumnos rompe la trazabilidad de los intentos.
 Consecuencia: T9 deja de estar diferida. Se implementa el POST de emergencia sin sesión, con la marca
 `credencial_emergencia` y el aviso al entrar. El riesgo residual (el docente que fijó la clave la conoce) se
 mitiga con auditoría y marca, no se elimina.
+
+**L9.** Commits de la unidad en `feat/dev2-profesor-alumno`: `728370a` identidad (T1-T3), `f233e8f8`
+materialización del paquete de contratos, `ccfed55` E-01.
+
+**Corte del slice:** 5228 líneas cambiadas en 3 commits, muy por encima de las ~400 de un slice revisable.
+El excedente **no es autoría de esta unidad**: ~5000 líneas son el paquete documental copiado de
+`origin/docs/pr-b-equipo-contratos` (14 archivos). La unidad de código real es T1-T3: una migración y cuatro
+archivos de `src/`. Al publicar, el commit `f233e8f8` debe descartarse si el PR B se mergea antes, para no
+duplicar documentos.
+
+**L10.** Decisión del humano sobre la identidad del alumno al persistir intentos (elección entre tres
+opciones planteadas): «Exigir sesión y agregar el login del alumno» en la misma unidad. Motivo del bloqueo
+que obligó a decidir: `POST /api/quizzes/{id}/responder` era público y el alumno no tenía pantalla de login,
+así que no había forma de atribuir un intento a una persona. Exigir token sin arreglar el cliente habría
+roto el quiz que hoy funciona. Se implementa por tanto T4 + T5 + S14 juntos.
+
+**L11.** Commit `b46e483` (T4 + T5 + S14). Corte de slice actualizado: **6727 líneas en 4 commits** desde
+`origin/main`; el excedente sigue siendo el paquete documental de `f23e8f8`, no autoría de código. Deuda
+declarada en el cuerpo del commit: el login del alumno no tiene test automatizado, `state.js` neutraliza el
+`submit` heredado de `dashboard.js` sobre `#student-profile-form` (dos scripts sobre el mismo formulario), un
+token de docente también persiste intentos, los quizzes legados con `propietario='admin'` no muestran
+participantes a ningún docente, y el reintento ante la carrera por `numero` no tiene test de concurrencia.

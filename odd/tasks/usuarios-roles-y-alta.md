@@ -80,6 +80,11 @@ exige token; un token de admin califica pero no persiste (`persistido: false`). 
 cerrar la pestaña la sesión muere, porque la tablet es compartida. La identidad que muestra la pantalla sale
 del login, no del nombre libre de `localStorage`.
 
+**S15.** Un intento persistido tiene techo: ni la cantidad de respuestas ni el tamaño del JSON crecen sin
+límite (`R1-001`). Y `GET /api/profesor/quizzes/{id}/participantes` revalida el rol del llamante **en la
+base**, no en el JWT, igual que hace el responder (`R1-002`, E11).
+> Hallazgos informativos de la revisión nativa aprobada (`lineage review-19a5d368bd3ffd6b`).
+
 ### Notas de diseño que estas specs obligan
 
 - **`usuario` es inmutable para todos**, incluido el admin. Cambiarlo es cambiar de persona: los intentos
@@ -131,6 +136,8 @@ del login, no del nombre libre de `localStorage`.
 | T7 | Perfil y contraseña: alumno edita `grado`/`idioma`; docente edita su nombre; cambio de contraseña propio con verificación de la actual; reasignación por admin auditada | S8-S10 | inline | sí |
 | T8 | Listado y búsqueda de estudiantes para el docente (`GET /api/profesor/usuarios?q=`) | S11 | inline | sí |
 | T9 | Contraseña de emergencia: `POST /api/profesor/usuarios/{id}/credencial-emergencia` (sin sesión del alumno), marca `credencial_emergencia = 1`, auditada; el login informa `debe_cambiar_password` y el cambio propio apaga la marca | S11-S12 | inline | sí |
+| T15 | Acotar cantidad y tamaño de `respuestas` antes de persistir un intento | S15 | inline | sí |
+| T16 | `participantes` revalida el rol en la base en vez de confiar en el JWT | S15 | inline | sí |
 
 ---
 

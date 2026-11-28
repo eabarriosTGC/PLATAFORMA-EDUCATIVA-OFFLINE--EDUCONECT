@@ -1081,6 +1081,20 @@ struct EntregaConClave {
 const SIN_CUENTA_DE_ALUMNO: &str =
     "Esta sesión no es de un estudiante: el intento se calificó pero no se guardó";
 
+/// Techo de respuestas por intento (S15, R1-001).
+///
+/// El número y el contenido de `respuestas` los elige el cliente, así que un
+/// alumno autenticado podría crecer la base a voluntad. Ojo: **no** se compara
+/// con la cantidad de preguntas del cuestionario; una entrega más corta sigue
+/// calificando las preguntas faltantes como incorrectas.
+const MAX_RESPUESTAS: usize = 200;
+
+/// Techo de bytes UTF-8 del JSON serializado de `respuestas` (S15, R1-001).
+///
+/// Es el techo de lo que llega a la base, no del cuerpo HTTP: axum ya limita
+/// la petición (2 MB por defecto).
+const MAX_BYTES_RESPUESTAS: usize = 16 * 1024;
+
 fn respuesta_sin_persistir(resultado: ResultadoQuiz, motivo: &str) -> RespuestaIntentoQuiz {
     RespuestaIntentoQuiz {
         resultado,
@@ -1164,8 +1178,34 @@ async fn quiz_estudiante_responder(
         )));
     }
 
+    // S15 (R1-001): el techo se comprueba antes de tocar la tabla. La entrega
+    // ya se calificó arriba y el rechazo no reescribe el resultado.
+    //
+    // No se limita la cantidad de intentos por (quiz, alumno): cuántos envíos
+    // se permiten es una decisión de producto, no de esta tarea.
+    if respuestas.respuestas.len() > MAX_RESPUESTAS {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "La entrega trae {} respuestas; el máximo permitido es {MAX_RESPUESTAS}",
+                respuestas.respuestas.len()
+            ),
+        ));
+    }
+
     let respuestas_json = serde_json::to_string(&respuestas.respuestas)
         .map_err(|e| err_500(&format!("No se pudieron guardar las respuestas: {e}")))?;
+
+    // `String::len` es el largo en bytes UTF-8, que es lo que se guarda.
+    if respuestas_json.len() > MAX_BYTES_RESPUESTAS {
+        return Err(error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "La entrega ocupa {} bytes; el máximo permitido es {MAX_BYTES_RESPUESTAS}",
+                respuestas_json.len()
+            ),
+        ));
+    }
 
     let guardado = state
         .db
@@ -1299,9 +1339,31 @@ async fn profesor_participantes_quiz(
         .map_err(map_db_error)?
         .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "Cuestionario no encontrado"))?;
 
-    // Un token sin rol es el admin del dispositivo (ver `auth::Ambito::Admin`):
-    // ve cualquier nómina y no pertenece a este panel como docente.
-    let es_admin = matches!(user.rol.as_deref(), None | Some("admin"));
+    // S15 / R1-002: el rol se revalida **en la base**, no en el JWT. El token
+    // es una foto del momento del login: una cuenta degradada o revocada sigue
+    // enviando `rol: "docente"` hasta que expire. Mismo criterio que
+    // `quiz_estudiante_responder`.
+    let es_admin = match state
+        .db
+        .id_y_rol_usuario(&user.usuario)
+        .map_err(map_db_error)?
+    {
+        // Sin fila en `usuarios`: es el admin del dispositivo (`sub = "admin"`).
+        // No pertenece a este panel como docente y ve cualquier nómina.
+        None => true,
+        Some((_, rol)) => {
+            // Un alumno nunca lee participantes; una cuenta degradada pierde el
+            // acceso en el acto, sin esperar a que caduque el token.
+            if rol != "docente" {
+                return Err(error_response(
+                    StatusCode::FORBIDDEN,
+                    "Solo los docentes consultan los participantes de una actividad",
+                ));
+            }
+            false
+        }
+    };
+
     if !es_admin && user.usuario != propietario {
         return Err(error_response(
             StatusCode::FORBIDDEN,
@@ -3412,6 +3474,19 @@ mod http_intentos {
             .unwrap()
     }
 
+    /// Intentos guardados de un alumno concreto: un rechazo no puede moverlo.
+    fn intentos_del_estudiante(db: &Database, usuario: &str) -> i64 {
+        db.conn()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM intentos i JOIN usuarios u ON u.id = i.usuario_id \
+                 WHERE u.usuario = ?1",
+                [usuario],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn responder_sin_token_es_401_y_las_rutas_publicas_siguen_sin_token() {
         // S13: el intento exige sesion. Sin token no se califica ni se guarda.
@@ -3646,6 +3721,219 @@ mod http_intentos {
         // Un estudiante no entra al panel docente (guardia de rol existente).
         let (estado, _) = pedir(&router, "GET", &ruta, Some(&ana), None).await;
         assert_eq!(estado, StatusCode::FORBIDDEN, "el alumno no ve la nomina");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn participantes_revalidan_el_rol_en_la_base_no_en_el_jwt() {
+        // S15 / R1-002: el token es una foto; la fila `usuarios` es la verdad.
+        // Un docente cuyo rol se revocó en la base no puede seguir leyendo la
+        // nómina con el token viejo, que todavía dice `docente`.
+        let (state, dir) = AppState::for_test("part-rol-base");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let profe = alta_docente(&router, &admin, "profe", "Profe Uno").await;
+        let otro = alta_docente(&router, &admin, "profe2", "Profe Dos").await;
+        let id = quiz_publicado(&router, &profe, "Sumas del dueno").await;
+        let ruta = format!("/api/profesor/quizzes/{id}/participantes");
+
+        // Un participante real, para que la nómina tenga algo que filtrar.
+        let ana = alta_estudiante(&router, "ana", "Ana Perez", "5°").await;
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &format!("/api/quizzes/{id}/responder"),
+            Some(&ana),
+            Some(entrega(None)),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "intento de ana: {cuerpo}");
+
+        // El dueño del cuestionario sigue leyendo su nómina.
+        let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(&profe), None).await;
+        assert_eq!(estado, StatusCode::OK, "el dueno ve su nomina: {cuerpo}");
+        assert_eq!(como_json(&cuerpo)["total"], 1);
+
+        // Un segundo docente no.
+        let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(&otro), None).await;
+        assert_eq!(
+            estado,
+            StatusCode::FORBIDDEN,
+            "otro docente no ve la nomina ajena: {cuerpo}"
+        );
+
+        // El admin del dispositivo (sin fila en `usuarios`) sigue viendo cualquiera.
+        let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(&admin), None).await;
+        assert_eq!(estado, StatusCode::OK, "el admin ve la nomina: {cuerpo}");
+        assert_eq!(como_json(&cuerpo)["total"], 1);
+
+        // El hallazgo: se revoca el rol en la base y el token ya emitido sigue
+        // diciendo `docente`. La nómina debe cerrarse igual.
+        db.conn()
+            .unwrap()
+            .execute(
+                "UPDATE usuarios SET rol = 'estudiante' WHERE usuario = 'profe'",
+                [],
+            )
+            .unwrap();
+        let claims =
+            auth::decode_token(&profe, &db.jwt_secret).expect("el token de docente se decodifica");
+        assert_eq!(
+            claims.rol.as_deref(),
+            Some("docente"),
+            "el token emitido sigue declarando docente"
+        );
+        assert_eq!(
+            db.id_y_rol_usuario("profe")
+                .unwrap()
+                .map(|(_, rol)| rol)
+                .as_deref(),
+            Some("estudiante"),
+            "la base ya lo tiene como estudiante"
+        );
+
+        let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(&profe), None).await;
+        assert_eq!(
+            estado,
+            StatusCode::FORBIDDEN,
+            "un rol revocado en la base no lee la nomina: {cuerpo}"
+        );
+        assert!(
+            cuerpo.contains("error"),
+            "el rechazo explica el motivo: {cuerpo}"
+        );
+        assert!(
+            !cuerpo.contains("Ana Perez") && !cuerpo.contains("ana"),
+            "el rechazo no filtra nombres ni usuarios de la nomina: {cuerpo}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn responder_rechaza_mas_de_200_respuestas_y_no_persiste_nada() {
+        // S15 / R1-001: la cantidad de respuestas tiene techo y el rechazo no
+        // deja fila. Una entrega más corta que el cuestionario sigue calificando
+        // las preguntas faltantes como incorrectas: el techo cuenta, no compara.
+        let (state, dir) = AppState::for_test("int-techo-cantidad");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+        let id = quiz_publicado(&router, &admin, "Sumas con techo").await;
+        let token = alta_estudiante(&router, "ana", "Ana Perez", "5°").await;
+        let ruta = format!("/api/quizzes/{id}/responder");
+
+        // Exactamente 200 respuestas: el techo se acepta.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &ruta,
+            Some(&token),
+            Some(serde_json::json!({ "respuestas": vec![serde_json::json!(1); 200] })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "200 respuestas se aceptan: {cuerpo}");
+        assert_eq!(como_json(&cuerpo)["persistido"], true);
+        assert_eq!(intentos_del_estudiante(&db, "ana"), 1);
+
+        // 201: 400 y el contador del alumno no se mueve.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &ruta,
+            Some(&token),
+            Some(serde_json::json!({ "respuestas": vec![serde_json::json!(1); 201] })),
+        )
+        .await;
+        assert_eq!(
+            estado,
+            StatusCode::BAD_REQUEST,
+            "201 respuestas deben rechazarse: {cuerpo}"
+        );
+        assert!(
+            cuerpo.contains("200"),
+            "el mensaje dice el máximo de respuestas: {cuerpo}"
+        );
+        assert_eq!(
+            intentos_del_estudiante(&db, "ana"),
+            1,
+            "el rechazo no deja un intento nuevo"
+        );
+        assert_eq!(filas_intentos(&db), 1, "la tabla entera queda igual");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn responder_rechaza_una_entrega_de_mas_de_16_kib_y_no_persiste_nada() {
+        // S15 / R1-001: el techo son los bytes UTF-8 del JSON serializado de
+        // `respuestas`. Una sola respuesta de texto largo alcanza; el envío
+        // normal sigue guardando igual.
+        let (state, dir) = AppState::for_test("int-techo-bytes");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+        let id = quiz_publicado(&router, &admin, "Sumas de texto").await;
+        let token = alta_estudiante(&router, "beto", "Beto Ipuana", "3°").await;
+        let ruta = format!("/api/quizzes/{id}/responder");
+
+        // Envío normal: sigue guardando (PRESERVE de S13).
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &ruta,
+            Some(&token),
+            Some(entrega(None)),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "un envio normal sigue guardando: {cuerpo}");
+        assert_eq!(como_json(&cuerpo)["persistido"], true);
+        assert_eq!(intentos_del_estudiante(&db, "beto"), 1);
+
+        // Frontera exacta: `["..."]` ocupa 4 bytes más que el texto.
+        // 16384 bytes se aceptan; 16385 se rechazan.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &ruta,
+            Some(&token),
+            Some(serde_json::json!({ "respuestas": ["x".repeat(16384 - 4)] })),
+        )
+        .await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "16 KiB exactos se aceptan: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["persistido"], true);
+        assert_eq!(intentos_del_estudiante(&db, "beto"), 2);
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &ruta,
+            Some(&token),
+            Some(serde_json::json!({ "respuestas": ["x".repeat(16384 - 3)] })),
+        )
+        .await;
+        assert_eq!(
+            estado,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "16385 bytes deben rechazarse: {cuerpo}"
+        );
+        assert!(
+            cuerpo.contains("16384"),
+            "el mensaje dice el máximo en bytes: {cuerpo}"
+        );
+        assert_eq!(
+            intentos_del_estudiante(&db, "beto"),
+            2,
+            "el rechazo no deja un intento nuevo"
+        );
+        assert_eq!(filas_intentos(&db), 2, "la tabla entera queda igual");
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -532,3 +532,21 @@ Se reportan, no se corrigen acá:
 | Dos paneles docentes con definiciones distintas de «curso» y «estudiante» | `db.rs:901-960` vs `main.rs:1474-1495` | El docente ve dos números y no sabe cuál creer |
 | Dos políticas de sesión (`sessionStorage` vs `localStorage`) | `profesor.html:605` vs `profesores-view.tsx:69` | Obliga a loguearse dos veces |
 | Referencias `archivo:línea` desactualizadas en `dev1-firebase.md` | p. ej. `create_token` en `auth.rs:139`, no `:57` | Las conclusiones son correctas; las citas no |
+
+---
+
+## 9. Actualización posterior a la línea base
+
+Todo lo anterior describe la línea base `2858404`. En la rama `feat/dev2-profesor-alumno` el código ya no
+coincide con tres afirmaciones de este documento. Se dejan escritas, marcadas, para que nadie las lea como
+estado actual:
+
+| Afirmación original | Estado hoy |
+|---|---|
+| §2.3 y E7: los intentos **no** se persisten; el único rastro es `localStorage` | **Superado** por `b46e483`: tabla `intentos` inmutable, con clave de idempotencia, y `POST /api/quizzes/{id}/responder` la escribe. `localStorage` ya no es el único registro |
+| §2.5 y §2.7: el resultado del quiz se pierde al cambiar de dispositivo | **Superado** por lo mismo: el puntaje queda en la fila, no sólo en el navegador |
+| §3/E1 y §7: no existen `usuarios` ni roles | **Superado** por `728370a`: `usuarios` con rol único y `POST /api/login` con rol en el token |
+
+Sigue vigente: la ausencia de aulas y grupos (decisión del humano: «no existirán paredes»), la nómina
+derivada de intentos —ahora implementada—, las brechas de accesibilidad del §5 y todas las dependencias de
+DEV1 del §6, que no cambiaron porque nadie las resolvió todavía.

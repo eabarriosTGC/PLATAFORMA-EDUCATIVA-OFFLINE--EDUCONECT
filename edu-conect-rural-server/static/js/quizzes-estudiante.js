@@ -101,7 +101,13 @@
     var limites = q.type === 'numeric' ? ' step="any" min="' + q.min + '" max="' + q.max + '"' : '';
     return '<input class="quiz-text-answer" name="' + nombre + '" type="' + tipo + '"' + limites + ' autocomplete="off">';
   }
+  // Clave de idempotencia del intento en curso: se genera UNA sola vez al abrir la
+  // actividad y se reutiliza en cada reenvío, de modo que un reintento tras una
+  // respuesta perdida no cree un segundo intento (S13). «Intentar de nuevo» vuelve a
+  // llamar a cargar(), que genera clave nueva: eso es un intento distinto y deliberado.
+  var claveIntentoActual = null;
   function cargar(id) {
+    claveIntentoActual = claveIdempotencia();
     catalogo.hidden = true;
     player.hidden = false;
     player.innerHTML = '<div class="empty-state">Preparando actividad…</div>';
@@ -134,7 +140,7 @@
     api('/api/quizzes/' + quiz.id + '/responder', {
       method: 'POST',
       headers: cabecerasSesion(),
-      body: JSON.stringify({ respuestas: respuestas(quiz), clave_idempotencia: claveIdempotencia() })
+      body: JSON.stringify({ respuestas: respuestas(quiz), clave_idempotencia: claveIntentoActual || claveIdempotencia() })
     })
       .then(function (resultado) {
         var estudiante = (typeof AppState !== 'undefined' && AppState.usuario) || 'Estudiante';

@@ -401,6 +401,16 @@ fn app(state: AppState) -> Router {
         .route("/api/wikipedia/article", get(zim_no_disponible_api))
         .route("/api/wikipedia/zims", get(zim_no_disponible_api));
 
+    // El envío de un intento es el **único** endpoint de cuestionarios con
+    // sesión obligatoria (S13). Un router de una sola ruta con su propia capa
+    // deja el catálogo y el juego (`/api/quizzes`, `/jugar`) público como hoy.
+    let responder_con_sesion: Router<AppState> = Router::new()
+        .route(
+            "/api/quizzes/{id}/responder",
+            post(quiz_estudiante_responder),
+        )
+        .layer(auth::AuthLayer::new(state.db.jwt_secret.clone()));
+
     Router::new()
         // ── Health check (sin auth) ──
         .route("/health", get(|| async {
@@ -426,10 +436,10 @@ fn app(state: AppState) -> Router {
         // ── Cuestionarios para estudiantes (sin revelar soluciones) ──
         .route("/api/quizzes", get(quiz_estudiante_listar))
         .route("/api/quizzes/{id}/jugar", get(quiz_estudiante_obtener))
-        .route(
-            "/api/quizzes/{id}/responder",
-            post(quiz_estudiante_responder),
-        )
+        // `responder` exige sesión (S13) y viaja en su propio router de una sola
+        // ruta: la capa de autenticación no toca el resto de `/api/quizzes`,
+        // que sigue siendo público para el alumno sin cuenta.
+        .merge(responder_con_sesion)
         .route("/api/youtube", get(|| async {
             Json(serde_json::json!({"videos": [], "total": 0, "status": "offline_content_coming_soon"}))
         }))
@@ -460,6 +470,8 @@ fn app(state: AppState) -> Router {
                 .route("/quizzes/{id}", get(quiz_obtener).put(quiz_actualizar).delete(quiz_eliminar))
                 .route("/quizzes/{id}/publicacion", put(quiz_publicar))
                 .route("/quizzes/{id}/duplicar", post(quiz_duplicar))
+                // Nómina derivada de los intentos (S5).
+                .route("/quizzes/{id}/participantes", get(profesor_participantes_quiz))
                 // El estudiante no entra al panel docente: guardia de rol mínima,
                 // dentro de AuthLayer (que ya validó el token).
                 .layer(auth::RolLayer::new(auth::Ambito::Profesor))
@@ -1034,16 +1046,130 @@ async fn quiz_estudiante_obtener(
         .map_err(map_db_error)
 }
 
+/// Respuesta de `POST /api/quizzes/{id}/responder` (S13).
+///
+/// Aditiva sobre `ResultadoQuiz`: `correctas`, `total`, `porcentaje` y `detalle`
+/// se aplanan igual que antes (el frontend no cambia de forma) y se añade la
+/// identidad del intento guardado.
+#[derive(Debug, serde::Serialize)]
+struct RespuestaIntentoQuiz {
+    #[serde(flatten)]
+    resultado: ResultadoQuiz,
+    /// Fila de `intentos`. `None` cuando no se guardó nada.
+    intento_id: Option<i64>,
+    /// Secuencia del intento para (actividad, alumno). `None` si no se guardó.
+    numero: Option<i64>,
+    persistido: bool,
+    /// Por qué no se guardó, cuando `persistido` es `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    motivo: Option<String>,
+}
+
+/// Entrega del alumno: el `EntregaQuiz` de siempre más la clave opcional.
+///
+/// `clave_idempotencia` es opcional; si no llega, la capa de datos compone una
+/// estable. Es la que evita que un envío repetido (o reintentado sin red) cree
+/// un segundo intento (S13).
+#[derive(Debug, serde::Deserialize)]
+struct EntregaConClave {
+    respuestas: Vec<serde_json::Value>,
+    #[serde(default)]
+    clave_idempotencia: Option<String>,
+}
+
+/// Motivo cuando el token no tiene fila en `usuarios` (admin del dispositivo).
+const SIN_CUENTA_DE_ALUMNO: &str =
+    "Esta sesión no es de un estudiante: el intento se calificó pero no se guardó";
+
+fn respuesta_sin_persistir(resultado: ResultadoQuiz, motivo: &str) -> RespuestaIntentoQuiz {
+    RespuestaIntentoQuiz {
+        resultado,
+        intento_id: None,
+        numero: None,
+        persistido: false,
+        motivo: Some(motivo.to_string()),
+    }
+}
+
+/// Recompone el resultado de un intento ya guardado a partir de lo guardado.
+///
+/// En un reenvío devuelve el resultado **del intento original** (mismas
+/// respuestas, mismo quiz), no la calificación del cuerpo repetido. Si lo
+/// guardado no se puede leer, se cae al resultado ya calculado.
+fn resultado_del_intento(
+    quiz: &Quiz,
+    guardado: &db::IntentoGuardado,
+    calculado: ResultadoQuiz,
+) -> ResultadoQuiz {
+    match serde_json::from_str::<Vec<serde_json::Value>>(&guardado.respuestas) {
+        Ok(respuestas) => quiz.calificar(&EntregaQuiz { respuestas }),
+        Err(_) => calculado,
+    }
+}
+
 async fn quiz_estudiante_responder(
+    user: models::AuthUser,
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Json(entrega): Json<EntregaQuiz>,
-) -> Result<Json<ResultadoQuiz>, (StatusCode, Json<ApiError>)> {
-    state
+    Json(entrega): Json<EntregaConClave>,
+) -> Result<Json<RespuestaIntentoQuiz>, (StatusCode, Json<ApiError>)> {
+    let quiz = state
         .db
         .obtener_quiz_estudiante(id)
-        .map(|q| Json(q.calificar(&entrega)))
-        .map_err(map_db_error)
+        .map_err(map_db_error)?;
+    let respuestas = EntregaQuiz {
+        respuestas: entrega.respuestas,
+    };
+    // Calificar no cambia: es el mismo `Quiz::calificar` de siempre.
+    let resultado = quiz.calificar(&respuestas);
+
+    // El admin del dispositivo no vive en `usuarios`: califica (prueba de humo)
+    // pero no se le atribuye un intento a nadie.
+    let Some(usuario_id) = state.db.id_usuario(&user.usuario).map_err(map_db_error)? else {
+        return Ok(Json(respuesta_sin_persistir(
+            resultado,
+            SIN_CUENTA_DE_ALUMNO,
+        )));
+    };
+
+    // `intentos.total` exige `> 0`: un cuestionario sin preguntas se califica
+    // pero no produce un intento guardable.
+    if resultado.total == 0 {
+        return Ok(Json(respuesta_sin_persistir(
+            resultado,
+            "El cuestionario no tiene preguntas: no hay intento que guardar",
+        )));
+    }
+
+    let respuestas_json = serde_json::to_string(&respuestas.respuestas)
+        .map_err(|e| err_500(&format!("No se pudieron guardar las respuestas: {e}")))?;
+
+    let guardado = state
+        .db
+        .guardar_intento(
+            id,
+            usuario_id,
+            entrega.clave_idempotencia.as_deref(),
+            &respuestas_json,
+            f64::from(resultado.porcentaje),
+            resultado.correctas as i64,
+            resultado.total as i64,
+        )
+        .map_err(map_db_error)?;
+
+    let resultado = if guardado.reenviado {
+        resultado_del_intento(&quiz, &guardado, resultado)
+    } else {
+        resultado
+    };
+
+    Ok(Json(RespuestaIntentoQuiz {
+        resultado,
+        intento_id: Some(guardado.id),
+        numero: Some(guardado.numero),
+        persistido: true,
+        motivo: None,
+    }))
 }
 
 async fn quiz_listar(
@@ -1130,6 +1256,46 @@ async fn quiz_duplicar(
         .duplicar_quiz(id, &user.usuario)
         .map(|q| (StatusCode::CREATED, Json(q)))
         .map_err(map_db_error)
+}
+
+async fn profesor_participantes_quiz(
+    user: models::AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    // Propiedad del dato: `quizzes.propietario` (texto) contra el `sub` del
+    // token. Se consulta aparte de `obtener_quiz` para poder distinguir un 403
+    // (quiz de otro docente) de un 404 (quiz inexistente).
+    //
+    // Nota histórica: los cuestionarios legados llevan `propietario = "admin"`.
+    // El token del admin del dispositivo también tiene `sub = "admin"`, así que
+    // coincide por las dos vías; cualquier docente recibe 403 sobre ellos.
+    let propietario = state
+        .db
+        .propietario_de_quiz(id)
+        .map_err(map_db_error)?
+        .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "Cuestionario no encontrado"))?;
+
+    // Un token sin rol es el admin del dispositivo (ver `auth::Ambito::Admin`):
+    // ve cualquier nómina y no pertenece a este panel como docente.
+    let es_admin = matches!(user.rol.as_deref(), None | Some("admin"));
+    if !es_admin && user.usuario != propietario {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "Este cuestionario pertenece a otro docente",
+        ));
+    }
+
+    let participantes = state
+        .db
+        .listar_participantes_por_quiz(id)
+        .map_err(map_db_error)?;
+
+    Ok(Json(serde_json::json!({
+        "quiz_id": id,
+        "total": participantes.len(),
+        "participantes": participantes,
+    })))
 }
 
 async fn profesor_listar_estudiantes(
@@ -3058,6 +3224,405 @@ mod http_usuarios {
         .await;
         assert_eq!(estado, StatusCode::OK, "cuerpo: {cuerpo}");
         assert_eq!(como_json(&cuerpo)["rol"], "estudiante");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+// ══════════════════════════════════╡═══════════
+//  Tests HTTP de intentos persistidos y nómina (T4-T5, S5, S13)
+// ══════════════════════════════════╡═══════════
+
+#[cfg(all(test, not(feature = "zim")))]
+mod http_intentos {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use tower::ServiceExt;
+
+    const CLAVE: &str = "clave-de-prueba";
+
+    /// Ejercita el router real: (estado, cuerpo crudo).
+    async fn pedir(
+        router: &Router,
+        metodo: &str,
+        uri: &str,
+        token: Option<&str>,
+        cuerpo: Option<serde_json::Value>,
+    ) -> (StatusCode, String) {
+        let mut builder = Request::builder()
+            .method(metodo)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(t) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        let request = match cuerpo {
+            Some(json) => builder.body(Body::from(json.to_string())),
+            None => builder.body(Body::empty()),
+        }
+        .expect("peticion HTTP construible");
+
+        let respuesta = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("el router debe responder");
+        let estado = respuesta.status();
+        let bytes = axum::body::to_bytes(respuesta.into_body(), usize::MAX)
+            .await
+            .expect("cuerpo legible");
+        (estado, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn como_json(cuerpo: &str) -> serde_json::Value {
+        serde_json::from_str(cuerpo).unwrap_or_else(|e| panic!("JSON invalido: {cuerpo} ({e})"))
+    }
+
+    /// Token del admin del dispositivo, como lo emite `/admin/login` (sin rol).
+    fn token_admin(state: &AppState) -> String {
+        auth::create_token("admin", &state.db.jwt_secret).expect("token de admin")
+    }
+
+    /// Autentica una cuenta existente y devuelve su token.
+    async fn entrar(router: &Router, usuario: &str) -> String {
+        let (estado, cuerpo) = pedir(
+            router,
+            "POST",
+            "/api/login",
+            None,
+            Some(serde_json::json!({ "usuario": usuario, "password": CLAVE })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "login de {usuario}: {cuerpo}");
+        como_json(&cuerpo)["token"]
+            .as_str()
+            .expect("token en la respuesta de login")
+            .to_string()
+    }
+
+    /// Auto-registro de un estudiante (S3) seguido de login.
+    async fn alta_estudiante(router: &Router, usuario: &str, nombre: &str, grado: &str) -> String {
+        let (estado, cuerpo) = pedir(
+            router,
+            "POST",
+            "/api/usuarios",
+            None,
+            Some(serde_json::json!({
+                "usuario": usuario, "nombre": nombre, "password": CLAVE, "grado": grado
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "alta de {usuario}: {cuerpo}");
+        entrar(router, usuario).await
+    }
+
+    /// Alta de un docente por el admin (S1) y su token.
+    async fn alta_docente(router: &Router, admin: &str, usuario: &str, nombre: &str) -> String {
+        let (estado, cuerpo) = pedir(
+            router,
+            "POST",
+            "/admin/usuarios",
+            Some(admin),
+            Some(serde_json::json!({
+                "usuario": usuario, "nombre": nombre, "password": CLAVE
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "alta de {usuario}: {cuerpo}");
+        entrar(router, usuario).await
+    }
+
+    /// Cuestionario de una pregunta cuya respuesta correcta es la opcion 1.
+    fn cuerpo_quiz(titulo: &str) -> serde_json::Value {
+        serde_json::json!({
+            "titulo": titulo,
+            "descripcion": "Practica de sumas",
+            "tema": "Matematicas",
+            "preguntas": [{
+                "type": "choice",
+                "text": "2 + 2",
+                "options": ["3", "4"],
+                "answer": 1,
+                "time": 20
+            }]
+        })
+    }
+
+    /// Crea y publica un cuestionario; devuelve su id.
+    async fn quiz_publicado(router: &Router, token: &str, titulo: &str) -> i64 {
+        let (estado, cuerpo) = pedir(
+            router,
+            "POST",
+            "/api/profesor/quizzes",
+            Some(token),
+            Some(cuerpo_quiz(titulo)),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "crear quiz: {cuerpo}");
+        let id = como_json(&cuerpo)["id"].as_i64().expect("id del quiz");
+
+        let (estado, cuerpo) = pedir(
+            router,
+            "PUT",
+            &format!("/api/profesor/quizzes/{id}/publicacion"),
+            Some(token),
+            Some(serde_json::json!({ "publicado": true })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "publicar quiz: {cuerpo}");
+        id
+    }
+
+    /// Entrega con la respuesta correcta de `cuerpo_quiz`.
+    fn entrega(clave: Option<&str>) -> serde_json::Value {
+        match clave {
+            Some(clave) => serde_json::json!({ "respuestas": [1], "clave_idempotencia": clave }),
+            None => serde_json::json!({ "respuestas": [1] }),
+        }
+    }
+
+    fn filas_intentos(db: &Database) -> i64 {
+        db.conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM intentos", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn responder_sin_token_es_401_y_las_rutas_publicas_siguen_sin_token() {
+        // S13: el intento exige sesion. Sin token no se califica ni se guarda.
+        let (state, dir) = AppState::for_test("int-sin-token");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+        let id = quiz_publicado(&router, &admin, "Sumas ocultas").await;
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &format!("/api/quizzes/{id}/responder"),
+            None,
+            Some(entrega(None)),
+        )
+        .await;
+        assert_eq!(
+            estado,
+            StatusCode::UNAUTHORIZED,
+            "responder sin token debe ser 401: {cuerpo}"
+        );
+        assert_eq!(filas_intentos(&db), 0, "un rechazo no deja intentos");
+
+        // Diferencial: las rutas publicas del mismo bloque de cuestionarios se
+        // quedan como estaban (solo cambia `responder`).
+        for uri in ["/api/quizzes".to_string(), format!("/api/quizzes/{id}/jugar")] {
+            let (estado, cuerpo) = pedir(&router, "GET", &uri, None, None).await;
+            assert_eq!(
+                estado,
+                StatusCode::OK,
+                "{uri} debe seguir siendo publica: {cuerpo}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn intento_de_estudiante_se_persiste_y_el_numero_correlaciona() {
+        // S13: con token de estudiante el intento se guarda, y el segundo es el 2.
+        let (state, dir) = AppState::for_test("int-estudiante");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+        let id = quiz_publicado(&router, &admin, "Sumas del aula").await;
+        let token = alta_estudiante(&router, "ana", "Ana Perez", "5°").await;
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &format!("/api/quizzes/{id}/responder"),
+            Some(&token),
+            Some(entrega(None)),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "primer intento: {cuerpo}");
+        let primero = como_json(&cuerpo);
+        assert_eq!(primero["porcentaje"], 100);
+        assert_eq!(primero["correctas"], 1);
+        assert_eq!(primero["total"], 1);
+        assert_eq!(primero["detalle"], serde_json::json!([true]));
+        assert_eq!(primero["persistido"], true);
+        assert_eq!(primero["numero"], 1);
+        assert!(primero["intento_id"].as_i64().unwrap_or(0) > 0);
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &format!("/api/quizzes/{id}/responder"),
+            Some(&token),
+            Some(entrega(None)),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "segundo intento: {cuerpo}");
+        let segundo = como_json(&cuerpo);
+        assert_eq!(segundo["persistido"], true);
+        assert_eq!(segundo["numero"], 2, "el numero correlaciona por (quiz, alumno)");
+        assert_ne!(segundo["intento_id"], primero["intento_id"]);
+
+        assert_eq!(filas_intentos(&db), 2, "dos envios, dos intentos");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reenviar_la_misma_clave_devuelve_el_intento_guardado_y_no_duplica() {
+        // S13: mismo idempotency key = mismo intento, sin error y sin fila nueva.
+        let (state, dir) = AppState::for_test("int-replay");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+        let id = quiz_publicado(&router, &admin, "Sumas sin red").await;
+        let token = alta_estudiante(&router, "beto", "Beto Ipuana", "3°").await;
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &format!("/api/quizzes/{id}/responder"),
+            Some(&token),
+            Some(entrega(Some("clave-1"))),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "primer envio: {cuerpo}");
+        let guardado = como_json(&cuerpo);
+        assert_eq!(guardado["persistido"], true);
+        assert_eq!(guardado["numero"], 1);
+
+        for _ in 0..2 {
+            let (estado, cuerpo) = pedir(
+                &router,
+                "POST",
+                &format!("/api/quizzes/{id}/responder"),
+                Some(&token),
+                Some(entrega(Some("clave-1"))),
+            )
+            .await;
+            assert_eq!(estado, StatusCode::OK, "el reenvio no puede fallar: {cuerpo}");
+            let repetido = como_json(&cuerpo);
+            assert_eq!(repetido["persistido"], true);
+            assert_eq!(repetido["numero"], 1);
+            assert_eq!(
+                repetido["intento_id"], guardado["intento_id"],
+                "el reenvio devuelve el mismo intento"
+            );
+            assert_eq!(repetido["porcentaje"], guardado["porcentaje"]);
+            assert_eq!(repetido["detalle"], guardado["detalle"]);
+        }
+        assert_eq!(filas_intentos(&db), 1, "la clave evita el intento duplicado");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn token_de_admin_califica_sin_persistir() {
+        // S13: el admin califica (prueba de humo) pero no tiene fila en `usuarios`.
+        let (state, dir) = AppState::for_test("int-admin");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+        let id = quiz_publicado(&router, &admin, "Sumas de prueba").await;
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &format!("/api/quizzes/{id}/responder"),
+            Some(&admin),
+            Some(entrega(None)),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "el admin debe poder calificar: {cuerpo}");
+        let resultado = como_json(&cuerpo);
+        assert_eq!(resultado["porcentaje"], 100);
+        assert_eq!(resultado["correctas"], 1);
+        assert_eq!(resultado["detalle"], serde_json::json!([true]));
+        assert_eq!(resultado["persistido"], false);
+        assert_eq!(resultado["intento_id"], serde_json::Value::Null);
+        assert_eq!(resultado["numero"], serde_json::Value::Null);
+        assert!(
+            resultado["motivo"].as_str().is_some_and(|m| !m.is_empty()),
+            "el motivo explica por que no se guardo: {cuerpo}"
+        );
+        assert_eq!(filas_intentos(&db), 0, "el admin no deja intentos");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn participantes_se_derivan_de_los_intentos_y_respetan_al_dueno() {
+        // S5: la nomina es quien envio al menos un intento en ESA actividad.
+        let (state, dir) = AppState::for_test("part-nomina");
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let profe = alta_docente(&router, &admin, "profe", "Profe Uno").await;
+        let otro = alta_docente(&router, &admin, "profe2", "Profe Dos").await;
+        let id = quiz_publicado(&router, &profe, "Sumas de la nomina").await;
+        let ruta = format!("/api/profesor/quizzes/{id}/participantes");
+
+        let ana = alta_estudiante(&router, "ana", "Ana Perez", "5°").await;
+        let beto = alta_estudiante(&router, "beto", "Beto Ipuana", "3°").await;
+        let _carla = alta_estudiante(&router, "carla", "Carla Uriana", "4°").await;
+
+        for token in [&ana, &ana, &beto] {
+            let (estado, cuerpo) = pedir(
+                &router,
+                "POST",
+                &format!("/api/quizzes/{id}/responder"),
+                Some(token),
+                Some(entrega(None)),
+            )
+            .await;
+            assert_eq!(estado, StatusCode::OK, "intento: {cuerpo}");
+        }
+
+        let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(&profe), None).await;
+        assert_eq!(estado, StatusCode::OK, "nomina del dueno: {cuerpo}");
+        let nomina = como_json(&cuerpo);
+        assert_eq!(nomina["quiz_id"], id);
+        let participantes = nomina["participantes"]
+            .as_array()
+            .unwrap_or_else(|| panic!("participantes debe ser lista: {cuerpo}"));
+        assert_eq!(participantes.len(), 2, "solo quien intento: {cuerpo}");
+        assert_eq!(participantes[0]["usuario"], "ana");
+        assert_eq!(participantes[0]["nombre"], "Ana Perez");
+        assert_eq!(participantes[0]["grado"], "5°");
+        assert_eq!(participantes[0]["intentos"], 2);
+        assert_eq!(participantes[0]["mejor_porcentaje"], 100.0);
+        assert!(
+            participantes[0]["ultimo_enviado_en"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty()),
+            "la nomina dice cuando fue el ultimo envio: {cuerpo}"
+        );
+        assert_eq!(participantes[1]["usuario"], "beto");
+        assert_eq!(participantes[1]["intentos"], 1);
+        assert_eq!(nomina["total"], 2);
+
+        // El dueno de otro cuestionario no ve esta nomina.
+        let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(&otro), None).await;
+        assert_eq!(
+            estado,
+            StatusCode::FORBIDDEN,
+            "otro docente no ve la nomina ajena: {cuerpo}"
+        );
+
+        // El admin del dispositivo ve cualquiera.
+        let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(&admin), None).await;
+        assert_eq!(estado, StatusCode::OK, "el admin ve la nomina: {cuerpo}");
+        assert_eq!(como_json(&cuerpo)["total"], 2);
+
+        // Un estudiante no entra al panel docente (guardia de rol existente).
+        let (estado, _) = pedir(&router, "GET", &ruta, Some(&ana), None).await;
+        assert_eq!(estado, StatusCode::FORBIDDEN, "el alumno no ve la nomina");
 
         let _ = std::fs::remove_dir_all(dir);
     }

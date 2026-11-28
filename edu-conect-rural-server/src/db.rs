@@ -20,6 +20,30 @@ pub struct SearchResult {
     pub archivo_path: Option<String>, // ruta para libros
 }
 
+/// Intento recién guardado, o recuperado por su `clave_idempotencia` (S13).
+///
+/// `respuestas` viene del intento **guardado**: en un reenvío es lo que se
+/// envió la primera vez, no lo que traiga el cuerpo repetido.
+#[derive(Debug, Clone, Serialize)]
+pub struct IntentoGuardado {
+    pub id: i64,
+    pub numero: i64,
+    pub respuestas: String,
+    /// `true` cuando la fila ya existía y no se insertó nada (reenvío).
+    pub reenviado: bool,
+}
+
+/// Estudiante que participó en una actividad (S5: la nómina sale de `intentos`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ParticipanteQuiz {
+    pub usuario: String,
+    pub nombre: String,
+    pub grado: Option<String>,
+    pub intentos: i64,
+    pub mejor_porcentaje: f64,
+    pub ultimo_enviado_en: String,
+}
+
 /// Errores tipificados de la capa de base de datos.
 #[derive(Error, Debug)]
 pub enum DbError {
@@ -668,6 +692,214 @@ impl Database {
             |row| row.get::<_, i64>(0),
         ) {
             Ok(id) => Ok(Some(id)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(DbError::Sqlite(e)),
+        }
+    }
+
+    // ── intentos (S5, S13) ──────────────────────────────────────
+
+    /// Busca el intento de una `clave_idempotencia` y a quién pertenece.
+    ///
+    /// La tabla tiene `UNIQUE (clave_idempotencia)` global (006_usuarios.sql),
+    /// así que el dueño se devuelve aparte para distinguir un reenvío legítimo
+    /// de dos alumnos usando la misma clave.
+    fn intento_por_clave(
+        &self,
+        clave: &str,
+    ) -> Result<Option<(i64, IntentoGuardado)>, DbError> {
+        let conn = self.conn()?;
+        let fila = conn.query_row(
+            "SELECT usuario_id, id, numero, respuestas FROM intentos WHERE clave_idempotencia = ?1",
+            params![clave],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    IntentoGuardado {
+                        id: row.get(1)?,
+                        numero: row.get(2)?,
+                        respuestas: row.get(3)?,
+                        reenviado: true,
+                    },
+                ))
+            },
+        );
+        match fila {
+            Ok(fila) => Ok(Some(fila)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(DbError::Sqlite(e)),
+        }
+    }
+
+    /// Guarda un intento ya calificado (S13).
+    ///
+    /// Reglas que impone:
+    /// - `numero` correlaciona por `(quiz_id, usuario_id)`: `MAX(numero) + 1`.
+    /// - Misma `clave_idempotencia` + mismo alumno ⇒ se devuelve el intento ya
+    ///   guardado (`reenviado: true`), sin insertar ni fallar.
+    /// - Sin clave del cliente se compone una estable y determinista
+    ///   (`srv-{quiz}-{alumno}-{numero}`), nunca un valor aleatorio.
+    /// - La carrera por el mismo `numero` se reintenta **una** vez.
+    ///
+    /// Solo inserta: el trigger `intentos_inmutables` (BEFORE UPDATE) no puede
+    /// dispararse desde aquí.
+    pub fn guardar_intento(
+        &self,
+        quiz_id: i64,
+        usuario_id: i64,
+        clave_idempotencia: Option<&str>,
+        respuestas_json: &str,
+        porcentaje: f64,
+        correctas: i64,
+        total: i64,
+    ) -> Result<IntentoGuardado, DbError> {
+        let clave = match clave_idempotencia.map(str::trim).filter(|c| !c.is_empty()) {
+            Some(clave) if clave.chars().count() > 200 => {
+                return Err(DbError::Validacion(
+                    "La clave de idempotencia no puede superar 200 caracteres".into(),
+                ))
+            }
+            Some(clave) => Some(clave.to_string()),
+            None => None,
+        };
+
+        if let Some(clave) = &clave {
+            if let Some(guardado) = self.intento_ya_guardado(clave, usuario_id)? {
+                return Ok(guardado);
+            }
+        }
+
+        let mut ultimo_error: Option<rusqlite::Error> = None;
+        for intento in 0..=1 {
+            let mut conn = self.conn()?;
+            // `IMMEDIATE` serializa a los escritores antes de leer el MAX: sin eso
+            // dos envíos simultáneos pueden calcular el mismo `numero`. El
+            // reintento de abajo cubre lo que quede.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let numero: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(numero), 0) + 1 FROM intentos \
+                 WHERE quiz_id = ?1 AND usuario_id = ?2",
+                params![quiz_id, usuario_id],
+                |row| row.get(0),
+            )?;
+            let clave_final = clave
+                .clone()
+                .unwrap_or_else(|| format!("srv-{quiz_id}-{usuario_id}-{numero}"));
+
+            let insercion = tx.execute(
+                "INSERT INTO intentos \
+                 (quiz_id, usuario_id, numero, clave_idempotencia, respuestas, porcentaje, correctas, total) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    quiz_id,
+                    usuario_id,
+                    numero,
+                    clave_final,
+                    respuestas_json,
+                    porcentaje,
+                    correctas,
+                    total
+                ],
+            );
+
+            match insercion {
+                Ok(_) => {
+                    let id = tx.last_insert_rowid();
+                    tx.commit()?;
+                    return Ok(IntentoGuardado {
+                        id,
+                        numero,
+                        respuestas: respuestas_json.to_string(),
+                        reenviado: false,
+                    });
+                }
+                Err(e) => {
+                    // Rollback explícito: la transacción muere sin escribir nada.
+                    drop(tx);
+                    // La clave la ganó otro envío concurrente: mismo intento.
+                    if let Some(clave) = &clave {
+                        if let Some(guardado) = self.intento_ya_guardado(clave, usuario_id)? {
+                            return Ok(guardado);
+                        }
+                    }
+                    let colision_numero = matches!(
+                        &e,
+                        rusqlite::Error::SqliteFailure(err, Some(msg))
+                            if err.code == rusqlite::ErrorCode::ConstraintViolation
+                                && msg.contains("intentos.numero")
+                    );
+                    ultimo_error = Some(e);
+                    if !colision_numero || intento == 1 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Err(DbError::Sqlite(
+            ultimo_error.expect("un intento solo falla cuando hay error guardado"),
+        ))
+    }
+
+    /// Intento ya guardado con esa clave, si la clave es de este mismo alumno.
+    fn intento_ya_guardado(
+        &self,
+        clave: &str,
+        usuario_id: i64,
+    ) -> Result<Option<IntentoGuardado>, DbError> {
+        match self.intento_por_clave(clave)? {
+            Some((dueno, guardado)) if dueno == usuario_id => Ok(Some(guardado)),
+            Some(_) => Err(DbError::Validacion(
+                "Esa clave de idempotencia ya pertenece a otro intento".into(),
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Nómina de una actividad (S5): quién envió al menos un intento.
+    ///
+    /// Solo estudiantes: un intento de un docente o del admin no es un
+    /// participante del aula. Orden por nombre visible y `usuario` para
+    /// desempatar dos "Juan Pérez" (S3).
+    pub fn listar_participantes_por_quiz(
+        &self,
+        quiz_id: i64,
+    ) -> Result<Vec<ParticipanteQuiz>, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT u.usuario, u.nombre, u.grado, COUNT(i.id) AS intentos, \
+                    MAX(i.porcentaje) AS mejor_porcentaje, \
+                    MAX(i.enviado_en) AS ultimo_enviado_en \
+             FROM intentos i JOIN usuarios u ON u.id = i.usuario_id \
+             WHERE i.quiz_id = ?1 AND u.rol = 'estudiante' \
+             GROUP BY i.usuario_id \
+             ORDER BY u.nombre COLLATE NOCASE, u.usuario",
+        )?;
+        let filas = stmt.query_map(params![quiz_id], |row| {
+            Ok(ParticipanteQuiz {
+                usuario: row.get(0)?,
+                nombre: row.get(1)?,
+                grado: row.get(2)?,
+                intentos: row.get(3)?,
+                mejor_porcentaje: row.get(4)?,
+                ultimo_enviado_en: row.get(5)?,
+            })
+        })?;
+        Ok(filas.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// `propietario` de un cuestionario, sin filtrar por quién pregunta.
+    ///
+    /// `obtener_quiz` exige ser el dueño; la nómina necesita primero saber de
+    /// quién es el quiz para poder responder 403 (o 404 si no existe).
+    pub fn propietario_de_quiz(&self, quiz_id: i64) -> Result<Option<String>, DbError> {
+        let conn = self.conn()?;
+        match conn.query_row(
+            "SELECT propietario FROM quizzes WHERE id = ?1",
+            params![quiz_id],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(propietario) => Ok(Some(propietario)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(DbError::Sqlite(e)),
         }
@@ -1869,6 +2101,166 @@ mod tests {
         // el admin del dispositivo no tiene fila aqui.
         assert_eq!(db.id_usuario("PROFE").unwrap(), Some(profe.id));
         assert_eq!(db.id_usuario("admin").unwrap(), None);
+        drop(db);
+        limpiar_db(&path);
+    }
+
+    // ── intentos persistidos y nomina derivada (T4-T5, S5, S13) ─────
+
+    fn quiz_de_prueba(db: &Database) -> i64 {
+        // Se inserta directo en SQL: la capa de datos de cuestionarios vive en
+        // `quiz.rs` (fuera del alcance de esta unidad) y lo único que hace falta
+        // aquí es una fila con `propietario` para la FK y la nómina.
+        let conn = db.pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO quizzes (titulo, descripcion, tema, preguntas, propietario) \
+             VALUES ('Sumas', '', 'Matematicas', '[{\"type\":\"choice\"}]', 'profe')",
+            [],
+        )
+        .expect("crear cuestionario de prueba");
+        conn.last_insert_rowid()
+    }
+
+    fn estudiante(db: &Database, usuario: &str, nombre: &str, grado: &str) -> i64 {
+        db.crear_usuario(
+            &nuevo_con(usuario, nombre, "clave1", Some(grado), None),
+            Rol::Estudiante,
+            None,
+        )
+        .expect("crear estudiante")
+        .id
+    }
+
+    fn filas_intentos(db: &Database) -> i64 {
+        db.pool
+            .get()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM intentos", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_guardar_intento_numera_por_quiz_y_alumno() {
+        // S13: `numero` correlaciona por (actividad, alumno), no globalmente.
+        let (db, path) = db_con_usuarios("int-numera");
+        let quiz_id = quiz_de_prueba(&db);
+        let ana = estudiante(&db, "ana", "Ana Perez", "5°");
+        let beto = estudiante(&db, "beto", "Beto Ipuana", "3°");
+
+        let primero = db
+            .guardar_intento(quiz_id, ana, None, "[1]", 100.0, 1, 1)
+            .unwrap();
+        assert_eq!(primero.numero, 1);
+        assert!(!primero.reenviado, "un envío nuevo no es un reenvío");
+        assert!(primero.id > 0);
+
+        let segundo = db
+            .guardar_intento(quiz_id, ana, None, "[0]", 0.0, 0, 1)
+            .unwrap();
+        assert_eq!(segundo.numero, 2, "el segundo intento de Ana es el 2");
+        assert_ne!(segundo.id, primero.id);
+
+        // Otro alumno empieza su propia secuencia en 1.
+        let de_beto = db
+            .guardar_intento(quiz_id, beto, None, "[1]", 100.0, 1, 1)
+            .unwrap();
+        assert_eq!(de_beto.numero, 1);
+
+        // Sin clave del cliente se compone una estable, no aleatoria.
+        let claves: Vec<String> = {
+            let conn = db.pool.get().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT clave_idempotencia FROM intentos ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(claves.len(), 3);
+        assert!(claves.contains(&format!("srv-{quiz_id}-{ana}-1")));
+        assert!(claves.contains(&format!("srv-{quiz_id}-{ana}-2")));
+
+        // El ledger es inmutable: nada de lo escrito se reescribe (trigger).
+        assert_eq!(filas_intentos(&db), 3);
+        drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
+    fn test_guardar_intento_reenvio_por_clave_no_duplica() {
+        // S13: la misma clave devuelve el intento guardado, sin fila nueva.
+        let (db, path) = db_con_usuarios("int-replay");
+        let quiz_id = quiz_de_prueba(&db);
+        let ana = estudiante(&db, "ana", "Ana Perez", "5°");
+
+        let guardado = db
+            .guardar_intento(quiz_id, ana, Some("clave-a"), "[1]", 100.0, 1, 1)
+            .unwrap();
+        assert_eq!(guardado.numero, 1);
+        assert_eq!(guardado.respuestas, "[1]");
+
+        let repetido = db
+            .guardar_intento(quiz_id, ana, Some("  clave-a  "), "[0]", 0.0, 0, 1)
+            .unwrap();
+        assert!(repetido.reenviado, "el reenvío se anuncia");
+        assert_eq!(repetido.id, guardado.id);
+        assert_eq!(repetido.numero, 1);
+        assert_eq!(
+            repetido.respuestas, "[1]",
+            "el reenvío devuelve lo guardado, no el cuerpo nuevo"
+        );
+        assert_eq!(filas_intentos(&db), 1, "la clave evita el duplicado");
+
+        // `UNIQUE (clave_idempotencia)` es global: otra persona no puede reusarla.
+        let beto = estudiante(&db, "beto", "Beto Ipuana", "3°");
+        let err = db
+            .guardar_intento(quiz_id, beto, Some("clave-a"), "[1]", 100.0, 1, 1)
+            .expect_err("la clave de otro alumno no se acepta");
+        assert!(matches!(err, DbError::Validacion(_)), "error: {err:?}");
+        assert_eq!(filas_intentos(&db), 1);
+        drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
+    fn test_listar_participantes_por_quiz_ordena_y_agrega() {
+        // S5: la nomina son quienes enviaron al menos un intento en ESA actividad.
+        let (db, path) = db_con_usuarios("int-nomina");
+        let quiz_id = quiz_de_prueba(&db);
+        let otro_quiz = quiz_de_prueba(&db);
+        let zulema = estudiante(&db, "zule", "Zulema Uriana", "4°");
+        let ana = estudiante(&db, "ana", "Ana Perez", "5°");
+        let _carla = estudiante(&db, "carla", "Carla Ipuana", "2°");
+
+        db.guardar_intento(quiz_id, zulema, None, "[0]", 40.0, 0, 1)
+            .unwrap();
+        db.guardar_intento(quiz_id, ana, None, "[0]", 60.0, 0, 1)
+            .unwrap();
+        db.guardar_intento(quiz_id, ana, None, "[1]", 90.0, 1, 1)
+            .unwrap();
+
+        let participantes = db.listar_participantes_por_quiz(quiz_id).unwrap();
+        assert_eq!(participantes.len(), 2, "Carla no intentó nada");
+        assert_eq!(participantes[0].usuario, "ana", "ordenado por nombre");
+        assert_eq!(participantes[0].nombre, "Ana Perez");
+        assert_eq!(participantes[0].grado.as_deref(), Some("5°"));
+        assert_eq!(participantes[0].intentos, 2);
+        assert_eq!(participantes[0].mejor_porcentaje, 90.0);
+        assert!(!participantes[0].ultimo_enviado_en.is_empty());
+        assert_eq!(participantes[1].usuario, "zule");
+        assert_eq!(participantes[1].intentos, 1);
+        assert_eq!(participantes[1].mejor_porcentaje, 40.0);
+
+        // Otra actividad sin intentos: nomina vacía, no la de todos los alumnos.
+        assert!(db
+            .listar_participantes_por_quiz(otro_quiz)
+            .unwrap()
+            .is_empty());
+
+        // El dueño del quiz se puede consultar sin ser quien pregunta.
+        assert_eq!(db.propietario_de_quiz(quiz_id).unwrap().as_deref(), Some("profe"));
+        assert_eq!(db.propietario_de_quiz(9999).unwrap(), None);
         drop(db);
         limpiar_db(&path);
     }

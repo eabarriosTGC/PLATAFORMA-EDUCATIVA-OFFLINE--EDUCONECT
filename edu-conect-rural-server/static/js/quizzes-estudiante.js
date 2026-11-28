@@ -17,10 +17,44 @@
   function api(ruta, opciones) {
     return fetch(ruta, opciones).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (body) {
-        if (!r.ok) throw new Error(body.error || 'No se pudo completar la operación');
+        if (!r.ok) {
+          var error = new Error(body.error || 'No se pudo completar la operación');
+          error.status = r.status;
+          throw error;
+        }
         return body;
       });
     });
+  }
+  /** Abre el login del alumno (js/state.js) si está disponible. */
+  function pedirLogin(mensaje) {
+    if (typeof abrirLoginEstudiante === 'function') abrirLoginEstudiante(mensaje);
+  }
+  function cabecerasSesion() {
+    var cabeceras = { 'Content-Type': 'application/json' };
+    var token = typeof tokenEstudiante === 'function' ? tokenEstudiante() : '';
+    if (token) cabeceras.Authorization = 'Bearer ' + token;
+    return cabeceras;
+  }
+  function claveIdempotencia() {
+    if (typeof nuevaClaveIdempotencia === 'function') return nuevaClaveIdempotencia();
+    return 'cli-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  }
+  /** Aviso en el propio cuestionario: sin sesión, el intento no se guarda (S13). */
+  function avisarSesion() {
+    if (document.getElementById('quiz-sesion-aviso')) return;
+    var aviso = document.createElement('div');
+    aviso.id = 'quiz-sesion-aviso';
+    aviso.className = 'quiz-session-warning';
+    aviso.setAttribute('role', 'alert');
+    aviso.innerHTML = '<p>Necesitas entrar con tu usuario y contraseña para guardar tu intento. ' +
+      'Tu sesión no está abierta o se cerró.</p>' +
+      '<button class="quiz-primary" id="quiz-sesion-entrar" type="button">Entrar de nuevo</button>';
+    player.insertBefore(aviso, player.firstChild);
+    var boton = document.getElementById('quiz-sesion-entrar');
+    if (boton) boton.onclick = function () {
+      pedirLogin('Entra con tu usuario y contraseña para guardar tu intento.');
+    };
   }
   function mostrarCatalogo() {
     player.hidden = true;
@@ -96,9 +130,14 @@
     var boton = player.querySelector('[type="submit"]');
     boton.disabled = true;
     boton.textContent = 'Calificando…';
-    api('/api/quizzes/' + quiz.id + '/responder', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ respuestas: respuestas(quiz) }) })
+    // La clave hace que un reenvío (o un reintento sin red) no cree otro intento.
+    api('/api/quizzes/' + quiz.id + '/responder', {
+      method: 'POST',
+      headers: cabecerasSesion(),
+      body: JSON.stringify({ respuestas: respuestas(quiz), clave_idempotencia: claveIdempotencia() })
+    })
       .then(function (resultado) {
-        var estudiante = localStorage.getItem('educonect_estudiante') || 'Estudiante';
+        var estudiante = (typeof AppState !== 'undefined' && AppState.usuario) || 'Estudiante';
         localStorage.setItem('educonect_quiz_ultimo_' + quiz.id, JSON.stringify({ porcentaje: resultado.porcentaje, fecha: new Date().toISOString(), estudiante: estudiante }));
         player.querySelectorAll('[data-question]').forEach(function (n, i) { n.classList.add(resultado.detalle[i] ? 'quiz-correct' : 'quiz-wrong'); });
         var form = document.getElementById('quiz-form');
@@ -106,7 +145,17 @@
         form.insertAdjacentHTML('beforeend', '<div class="quiz-result"><div class="quiz-score">' + resultado.porcentaje + '%</div><strong>' + resultado.correctas + ' de ' + resultado.total + ' correctas</strong><div class="quiz-actions" style="justify-content:center"><button class="quiz-primary" id="quiz-retry" type="button">Intentar de nuevo</button><button class="quiz-secondary" id="quiz-finish" type="button">Volver al catálogo</button></div></div>');
         document.getElementById('quiz-retry').onclick = function () { cargar(quiz.id); };
         document.getElementById('quiz-finish').onclick = mostrarCatalogo;
-      }).catch(function (e) { boton.disabled = false; boton.textContent = 'Calificar actividad'; alert(e.message); });
+      })
+      .catch(function (e) {
+        boton.disabled = false;
+        boton.textContent = 'Calificar actividad';
+        if (e && e.status === 401) {
+          avisarSesion();
+          pedirLogin('Tu sesión se cerró o no has entrado. Entra de nuevo para guardar tu intento.');
+          return;
+        }
+        alert((e && e.message) || 'No se pudo calificar la actividad');
+      });
   }
   mostrarCatalogo();
   if (location.hash === '#cuestionarios') setTimeout(function () { setView('cuestionarios'); }, 0);

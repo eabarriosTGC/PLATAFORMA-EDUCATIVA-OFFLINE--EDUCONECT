@@ -248,6 +248,13 @@ var EduconectLogin = (function () {
       notifyState();
     }).catch(function (error) {
       liberar(boton, 'Entrar');
+      // Tablet compartida: una contraseña escrita no puede quedar en pantalla
+      // después de un intento fallido (hallazgo R1-001).
+      var clave = q('student-login-password');
+      if (clave) {
+        clave.value = '';
+        clave.focus();
+      }
       pintarError((error && error.message) || 'No se pudo entrar. Intenta de nuevo.');
     });
   }
@@ -284,6 +291,9 @@ var EduconectLogin = (function () {
       notifyState();
     }).catch(function (error) {
       liberar(boton, 'Guardar nombre');
+      // Misma razón que en el login: la contraseña no queda en pantalla.
+      var clave = q('student-registro-password');
+      if (clave) clave.value = '';
       pintarError((error && error.message) || 'No se pudo crear la cuenta.');
     });
   }

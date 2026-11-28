@@ -1,7 +1,10 @@
 use rusqlite::{params, Connection};
+use std::str::FromStr;
 use thiserror::Error;
 
-use crate::models::{AdminUsuario, ArchivoResponse, Curso, NuevoProgreso, Progreso};
+use crate::models::{
+    AdminUsuario, ArchivoResponse, Curso, NuevoProgreso, NuevoUsuario, Progreso, Rol, Usuario,
+};
 use serde::Serialize;
 
 /// Resultado de búsqueda unificado
@@ -97,6 +100,7 @@ impl Database {
         Self::ejecutar_migraciones_content(&mut bootstrap)?;
         Self::ejecutar_migraciones_search(&mut bootstrap)?;
         Self::ejecutar_migraciones_quizzes(&mut bootstrap)?;
+        Self::ejecutar_migraciones_usuarios(&mut bootstrap)?;
         Self::reindex_search(&mut bootstrap)?;
 
         // 4. Cierre del bootstrap antes de crear el pool.
@@ -149,6 +153,18 @@ impl Database {
         }
         tx.commit()?;
         tracing::info!("Migración de cuestionarios ejecutada");
+        Ok(())
+    }
+
+    /// Usuarios (un rol por persona) y ledger de intentos.
+    ///
+    /// Idempotente: el script usa `IF NOT EXISTS` porque se re-ejecuta en cada
+    /// arranque. Ver `odd/tasks/usuarios-roles-y-alta.md` (T1).
+    fn ejecutar_migraciones_usuarios(conn: &mut Connection) -> Result<(), DbError> {
+        let tx = conn.transaction()?;
+        tx.execute_batch(include_str!("../migrations/006_usuarios.sql"))?;
+        tx.commit()?;
+        tracing::info!("Migración de usuarios e intentos ejecutada");
         Ok(())
     }
 
@@ -420,6 +436,241 @@ impl Database {
         let count: i64 =
             conn.query_row("SELECT COUNT(*) FROM admin_usuarios", [], |row| row.get(0))?;
         Ok(count)
+    }
+
+    // ── usuarios y roles ─╨─
+
+    /// Normaliza y valida la credencial `usuario` (S3: la identidad es el usuario).
+    ///
+    /// Minúsculas, sin espacios en los extremos, entre 3 y 40 caracteres de
+    /// `[a-z0-9._-]`, empezando por letra. Es la regla única del alta; el login
+    /// solo normaliza, porque ahí un valor raro es una credencial incorrecta y
+    /// no un error de formulario.
+    fn normalizar_usuario(usuario: &str) -> Result<String, DbError> {
+        let normalizado = usuario.trim().to_lowercase();
+        if !(3..=40).contains(&normalizado.chars().count()) {
+            return Err(DbError::Validacion(
+                "El usuario debe tener entre 3 y 40 caracteres".into(),
+            ));
+        }
+
+        let empieza_por_letra = normalizado
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_lowercase())
+            .unwrap_or(false);
+        let solo_permitidos = normalizado.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
+        });
+        if !empieza_por_letra || !solo_permitidos {
+            return Err(DbError::Validacion(
+                "El usuario solo admite letras, números, punto, guion y guion bajo, \
+                 y debe empezar por una letra"
+                    .into(),
+            ));
+        }
+        Ok(normalizado)
+    }
+
+    /// Mapea una fila de `usuarios` al modelo público.
+    ///
+    /// El SELECT que lo alimenta nunca pide `credencial_hash`: el hash no sale
+    /// de la capa de datos.
+    fn fila_a_usuario(row: &rusqlite::Row<'_>) -> rusqlite::Result<Usuario> {
+        let rol_texto: String = row.get(5)?;
+        let rol = Rol::from_str(&rol_texto).map_err(|e| {
+            // El CHECK de la tabla impide llegar aquí; si llega, es corrupción.
+            rusqlite::Error::FromSqlConversionFailure(
+                5,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            )
+        })?;
+        Ok(Usuario {
+            id: row.get(0)?,
+            usuario: row.get(1)?,
+            nombre: row.get(2)?,
+            grado: row.get(3)?,
+            idioma: row.get(4)?,
+            rol,
+            estado: row.get(6)?,
+            creado_en: row.get(7)?,
+        })
+    }
+
+    /// Normaliza un campo de texto opcional: trim y vacío → NULL.
+    fn limpiar_opcional(valor: &Option<String>) -> Option<String> {
+        valor
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string())
+    }
+
+    /// Crea una cuenta con el rol que fija la ruta (S1 admin→docente, S2
+    /// docente→estudiante, S3 auto-registro→estudiante).
+    ///
+    /// El rol nunca viene del payload. `creado_por` es la fila del docente o
+    /// admin que dio el alta, o `NULL` en el auto-registro. Un `usuario`
+    /// duplicado es un error de validación con mensaje propio, no un error de
+    /// SQLite filtrado al usuario.
+    pub fn crear_usuario(
+        &self,
+        nuevo: &NuevoUsuario,
+        rol: Rol,
+        creado_por: Option<i64>,
+    ) -> Result<Usuario, DbError> {
+        let usuario = Self::normalizar_usuario(&nuevo.usuario)?;
+        let nombre = nuevo.nombre.trim().to_string();
+        if nombre.is_empty() || nombre.chars().count() > 80 {
+            return Err(DbError::Validacion(
+                "El nombre debe tener entre 1 y 80 caracteres".into(),
+            ));
+        }
+        if nuevo.password.chars().count() < 4 {
+            return Err(DbError::Validacion(
+                "La contraseña debe tener al menos 4 caracteres".into(),
+            ));
+        }
+
+        // Un docente o un admin no cursa grado ni declara lengua de trabajo:
+        // se ignoran aunque vengan en el cuerpo (el rol manda, S6).
+        let (grado, idioma) = if rol == Rol::Estudiante {
+            (
+                Self::limpiar_opcional(&nuevo.grado),
+                Self::limpiar_opcional(&nuevo.idioma),
+            )
+        } else {
+            (None, None)
+        };
+
+        // Mismo algoritmo que `admin_usuarios`. Coste 10 en vez del 12 del
+        // arranque: esto lo usan niños en un aula, no un despliegue.
+        let hash = bcrypt::hash(&nuevo.password, 10)
+            .map_err(|e| DbError::Validacion(format!("No se pudo proteger la contraseña: {e}")))?;
+
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO usuarios (usuario, nombre, grado, idioma, rol, credencial_hash, creado_por) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![usuario, nombre, grado, idioma, rol.as_str(), hash, creado_por],
+        )
+        .map_err(|e| match &e {
+            // UNIQUE(usuario): la credencial ya existe en el nodo.
+            rusqlite::Error::SqliteFailure(err, Some(msg))
+                if err.code == rusqlite::ErrorCode::ConstraintViolation
+                    && msg.contains("usuarios.usuario") =>
+            {
+                DbError::Validacion("Ya existe una cuenta con ese usuario".into())
+            }
+            _ => DbError::Sqlite(e),
+        })?;
+
+        let id = conn.last_insert_rowid();
+        conn.query_row(
+            "SELECT id, usuario, nombre, grado, idioma, rol, estado, creado_en \
+             FROM usuarios WHERE id = ?1",
+            params![id],
+            Self::fila_a_usuario,
+        )
+        .map_err(DbError::Sqlite)
+    }
+
+    /// Autentica a un docente o estudiante contra `usuarios` (S3).
+    ///
+    /// Usuario desconocido y contraseña incorrecta devuelven el **mismo**
+    /// mensaje: el login no puede decir qué parte falló. La cuenta inactiva se
+    /// anuncia solo después de verificar la contraseña, para no revelar qué
+    /// usuarios existen.
+    pub fn autenticar_usuario(&self, usuario: &str, password: &str) -> Result<Usuario, DbError> {
+        const CREDENCIAL_INVALIDA: &str = "Usuario o contraseña incorrectos";
+
+        let buscado = usuario.trim().to_lowercase();
+        if buscado.is_empty() || password.is_empty() {
+            return Err(DbError::Validacion(CREDENCIAL_INVALIDA.into()));
+        }
+
+        let conn = self.conn()?;
+        let fila = conn.query_row(
+            "SELECT id, usuario, nombre, grado, idioma, rol, credencial_hash, estado, creado_en \
+             FROM usuarios WHERE usuario = ?1",
+            params![buscado],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            },
+        );
+        let (id, usuario_guardado, nombre, grado, idioma, rol_texto, hash, estado, creado_en) =
+            match fila {
+                Ok(fila) => fila,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(DbError::Validacion(CREDENCIAL_INVALIDA.into()))
+                }
+                Err(e) => return Err(DbError::Sqlite(e)),
+            };
+
+        if !bcrypt::verify(password, &hash).unwrap_or(false) {
+            return Err(DbError::Validacion(CREDENCIAL_INVALIDA.into()));
+        }
+
+        if estado != "activo" {
+            return Err(DbError::Validacion(
+                "La cuenta está inactiva. Consulta con tu docente.".into(),
+            ));
+        }
+
+        let rol = Rol::from_str(&rol_texto)
+            .map_err(|e| DbError::Validacion(format!("Rol inválido en la cuenta: {e}")))?;
+        Ok(Usuario {
+            id,
+            usuario: usuario_guardado,
+            nombre,
+            grado,
+            idioma,
+            rol,
+            estado,
+            creado_en,
+        })
+    }
+
+    /// Lista las cuentas de un rol (el admin lista docentes; el docente,
+    /// estudiantes). El nombre se repite (S3): `usuario` desempata.
+    pub fn listar_usuarios_por_rol(&self, rol: Rol) -> Result<Vec<Usuario>, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, usuario, nombre, grado, idioma, rol, estado, creado_en FROM usuarios \
+             WHERE rol = ?1 ORDER BY nombre COLLATE NOCASE, usuario",
+        )?;
+        let usuarios = stmt
+            .query_map(params![rol.as_str()], Self::fila_a_usuario)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(usuarios)
+    }
+
+    /// Fila `usuarios` del `sub` del token, si existe.
+    ///
+    /// El admin del dispositivo vive en `admin_usuarios` y no tiene fila aquí:
+    /// devuelve `None` para que `creado_por` quede NULL en vez de inventar un id.
+    pub fn id_usuario(&self, usuario: &str) -> Result<Option<i64>, DbError> {
+        let conn = self.conn()?;
+        match conn.query_row(
+            "SELECT id FROM usuarios WHERE usuario = ?1",
+            params![usuario.trim().to_lowercase()],
+            |row| row.get::<_, i64>(0),
+        ) {
+            Ok(id) => Ok(Some(id)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(DbError::Sqlite(e)),
+        }
     }
 
     // ── contenido ────────────────────────────────────────────────────
@@ -1286,6 +1537,339 @@ mod tests {
             "no debe rehashear un admin ya seguro"
         );
         drop(db2);
+        limpiar_db(&path);
+    }
+
+    // ── usuarios y roles (T2-T3, S1-S6) ─────────────────────────────
+
+    fn db_con_usuarios(tag: &str) -> (Database, String) {
+        let path = temp_db(tag);
+        let db =
+            Database::open_internal(&path, secret_test(), Some("clave-segura-de-prueba".into()))
+                .unwrap();
+        (db, path)
+    }
+
+    fn nuevo(usuario: &str, nombre: &str, password: &str) -> NuevoUsuario {
+        nuevo_con(usuario, nombre, password, None, None)
+    }
+
+    fn nuevo_con(
+        usuario: &str,
+        nombre: &str,
+        password: &str,
+        grado: Option<&str>,
+        idioma: Option<&str>,
+    ) -> NuevoUsuario {
+        NuevoUsuario {
+            usuario: usuario.into(),
+            nombre: nombre.into(),
+            password: password.into(),
+            grado: grado.map(|g| g.to_string()),
+            idioma: idioma.map(|i| i.to_string()),
+        }
+    }
+
+    #[test]
+    fn test_crear_usuario_normaliza_y_no_expone_hash() {
+        // S3: la identidad es el usuario; el alta nunca devuelve la credencial.
+        let (db, path) = db_con_usuarios("usr-alta");
+        let creado = db
+            .crear_usuario(
+                &nuevo("  Ana.Perez_1 ", "Ana Perez", "abcd"),
+                Rol::Estudiante,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            creado.usuario, "ana.perez_1",
+            "el usuario se normaliza a minusculas y sin espacios"
+        );
+        assert_eq!(creado.nombre, "Ana Perez");
+        assert_eq!(creado.rol, Rol::Estudiante);
+        assert_eq!(creado.estado, "activo");
+        assert!(creado.id > 0);
+        assert!(!creado.creado_en.is_empty());
+
+        let json = serde_json::to_string(&creado).unwrap();
+        assert!(
+            !json.contains("credencial_hash") && !json.contains("hash"),
+            "la respuesta no expone el hash: {json}"
+        );
+        // La contrasena minima (4) se guarda verificable.
+        assert_eq!(
+            db.autenticar_usuario("ana.perez_1", "abcd").unwrap().id,
+            creado.id
+        );
+        drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
+    fn test_crear_usuario_duplicado_es_validacion() {
+        // S3: `usuario` es la credencial y es unica, sin distinguir mayusculas.
+        let (db, path) = db_con_usuarios("usr-duplicado");
+        db.crear_usuario(&nuevo("juan", "Juan", "clave1"), Rol::Estudiante, None)
+            .unwrap();
+
+        for repetido in ["juan", "JUAN", "  Juan  "] {
+            let err = db
+                .crear_usuario(&nuevo(repetido, "Otro Juan", "clave2"), Rol::Estudiante, None)
+                .expect_err("el usuario duplicado debe rechazarse");
+            assert!(
+                matches!(err, DbError::Validacion(_)),
+                "debe ser Validacion, no un error SQLite: {err:?}"
+            );
+            assert_eq!(err.to_string(), "Ya existe una cuenta con ese usuario");
+        }
+        assert_eq!(
+            db.listar_usuarios_por_rol(Rol::Estudiante).unwrap().len(),
+            1,
+            "un alta rechazada no deja filas"
+        );
+        drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
+    fn test_crear_usuario_rechaza_credencial_y_password_invalidas() {
+        // S3: la credencial tiene forma de usuario, no de nombre visible.
+        let (db, path) = db_con_usuarios("usr-invalidos");
+        let largo = "a".repeat(41);
+        for usuario in [
+            "ma ria",
+            "1maria",
+            "ab",
+            "ma@ria",
+            "",
+            largo.as_str(),
+        ] {
+            let err = match db.crear_usuario(
+                &nuevo(usuario, "Maria", "clave1"),
+                Rol::Estudiante,
+                None,
+            ) {
+                Err(e) => e,
+                Ok(u) => panic!("'{usuario}' debe rechazarse, pero se creo {u:?}"),
+            };
+            assert!(
+                matches!(err, DbError::Validacion(_)),
+                "'{usuario}' debe rechazarse como Validacion: {err:?}"
+            );
+        }
+
+        let err = db
+            .crear_usuario(&nuevo("maria", "Maria", "abc"), Rol::Estudiante, None)
+            .expect_err("la contrasena de 3 caracteres debe rechazarse");
+        assert!(
+            err.to_string().contains("contrasena") || err.to_string().contains("contraseña"),
+            "mensaje: {err}"
+        );
+
+        assert!(
+            db.listar_usuarios_por_rol(Rol::Estudiante)
+                .unwrap()
+                .is_empty(),
+            "ningun alta invalida deja filas"
+        );
+        drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
+    fn test_autenticar_usuario_y_errores_que_no_filtran() {
+        let (db, path) = db_con_usuarios("usr-login");
+        db.crear_usuario(&nuevo("luis", "Luis", "abcd"), Rol::Estudiante, None)
+            .unwrap();
+
+        let autenticado = db.autenticar_usuario("  LUIS ", "abcd").unwrap();
+        assert_eq!(autenticado.usuario, "luis");
+        assert_eq!(autenticado.rol, Rol::Estudiante);
+        assert_eq!(autenticado.estado, "activo");
+
+        let desconocido = db
+            .autenticar_usuario("nadie", "abcd")
+            .expect_err("un usuario inexistente no autentica");
+        let mala_clave = db
+            .autenticar_usuario("luis", "zzzz")
+            .expect_err("una contrasena incorrecta no autentica");
+        assert!(matches!(desconocido, DbError::Validacion(_)));
+        assert!(matches!(mala_clave, DbError::Validacion(_)));
+        assert_eq!(
+            desconocido.to_string(),
+            mala_clave.to_string(),
+            "el login no puede decir si fallo el usuario o la contrasena"
+        );
+        drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
+    fn test_autenticar_cuenta_inactiva_mensaje_distinto_sin_filtrar() {
+        let (db, path) = db_con_usuarios("usr-inactivo");
+        let creado = db
+            .crear_usuario(&nuevo("nino", "Nino", "clave1"), Rol::Estudiante, None)
+            .unwrap();
+        db.pool
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE usuarios SET estado='inactivo' WHERE id=?1",
+                params![creado.id],
+            )
+            .unwrap();
+
+        let inactiva = db
+            .autenticar_usuario("nino", "clave1")
+            .expect_err("una cuenta inactiva no autentica");
+        assert!(matches!(inactiva, DbError::Validacion(_)));
+
+        // Sin la contrasena correcta no se revela que la cuenta existe.
+        let mala_clave = db
+            .autenticar_usuario("nino", "zzzz")
+            .expect_err("contrasena incorrecta");
+        let desconocido = db
+            .autenticar_usuario("nadie", "zzzz")
+            .expect_err("usuario inexistente");
+        assert_eq!(mala_clave.to_string(), desconocido.to_string());
+        assert_ne!(
+            inactiva.to_string(),
+            mala_clave.to_string(),
+            "la cuenta inactiva se anuncia solo con la contrasena correcta"
+        );
+        drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
+    fn test_crear_estudiante_con_grado_e_idioma() {
+        // S3: el grado y la lengua de trabajo son del alumno, y son opcionales.
+        let (db, path) = db_con_usuarios("usr-grado");
+        let creado = db
+            .crear_usuario(
+                &nuevo_con("ana", "Ana", "clave1", Some(" 5° "), Some(" wayuunaiki ")),
+                Rol::Estudiante,
+                None,
+            )
+            .unwrap();
+        assert_eq!(creado.grado.as_deref(), Some("5°"));
+        assert_eq!(creado.idioma.as_deref(), Some("wayuunaiki"));
+
+        // Vacío o en blanco es "sin declarar": NULL, no cadena vacía.
+        let sin_declarar = db
+            .crear_usuario(
+                &nuevo_con("beto", "Beto", "clave2", Some("   "), Some("")),
+                Rol::Estudiante,
+                None,
+            )
+            .unwrap();
+        assert_eq!(sin_declarar.grado, None);
+        assert_eq!(sin_declarar.idioma, None);
+
+        // Se leen igual al autenticar y en la lista.
+        let autenticado = db.autenticar_usuario("ana", "clave1").unwrap();
+        assert_eq!(autenticado.grado.as_deref(), Some("5°"));
+        assert_eq!(autenticado.idioma.as_deref(), Some("wayuunaiki"));
+        let estudiantes = db.listar_usuarios_por_rol(Rol::Estudiante).unwrap();
+        let ana = estudiantes.iter().find(|u| u.usuario == "ana").unwrap();
+        assert_eq!(ana.grado.as_deref(), Some("5°"));
+        assert_eq!(ana.idioma.as_deref(), Some("wayuunaiki"));
+        drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
+    fn test_crear_docente_ignora_grado_e_idioma() {
+        // Un docente no cursa grado: si llega en el payload, se guarda NULL.
+        let (db, path) = db_con_usuarios("usr-docente-grado");
+        let docente = db
+            .crear_usuario(
+                &nuevo_con("profe", "Profe", "clave1", Some("5°"), Some("wayuunaiki")),
+                Rol::Docente,
+                None,
+            )
+            .unwrap();
+        assert_eq!(docente.grado, None);
+        assert_eq!(docente.idioma, None);
+
+        let (grado, idioma): (Option<String>, Option<String>) = db
+            .pool
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT grado, idioma FROM usuarios WHERE id=?1",
+                params![docente.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(grado, None, "la columna grado quedó NULL");
+        assert_eq!(idioma, None, "la columna idioma quedó NULL");
+
+        // Un admin tampoco guarda grado, aunque llegue por la capa de datos.
+        let admin = db
+            .crear_usuario(
+                &nuevo_con("root", "Root", "clave2", Some("3°"), Some("es")),
+                Rol::Admin,
+                None,
+            )
+            .unwrap();
+        assert_eq!(admin.grado, None);
+        assert_eq!(admin.idioma, None);
+        drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
+    fn test_listar_usuarios_por_rol_filtra_y_permite_nombres_repetidos() {
+        // S3 + S6: dos "Juan Perez" conviven; el rol filtra la nomina.
+        let (db, path) = db_con_usuarios("usr-listar");
+        let profe = db
+            .crear_usuario(&nuevo("profe", "Profe Uno", "clave1"), Rol::Docente, None)
+            .unwrap();
+        let juan1 = db
+            .crear_usuario(&nuevo("juan1", "Juan Perez", "clave2"), Rol::Estudiante, None)
+            .unwrap();
+        let juan2 = db
+            .crear_usuario(
+                &nuevo("juan2", "Juan Perez", "clave3"),
+                Rol::Estudiante,
+                Some(profe.id),
+            )
+            .unwrap();
+
+        // S2: el docente que dio de alta al alumno queda registrado.
+        let creado_por: Option<i64> = db
+            .pool
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT creado_por FROM usuarios WHERE id=?1",
+                params![juan2.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(creado_por, Some(profe.id));
+
+        let estudiantes = db.listar_usuarios_por_rol(Rol::Estudiante).unwrap();
+        assert_eq!(estudiantes.len(), 2);
+        assert!(estudiantes.iter().all(|u| u.rol == Rol::Estudiante));
+        assert!(estudiantes
+            .iter()
+            .any(|u| u.id == juan1.id && u.nombre == "Juan Perez"));
+        assert!(estudiantes
+            .iter()
+            .any(|u| u.id == juan2.id && u.nombre == "Juan Perez"));
+
+        let docentes = db.listar_usuarios_por_rol(Rol::Docente).unwrap();
+        assert_eq!(docentes.len(), 1);
+        assert_eq!(docentes[0].id, profe.id);
+        assert!(db.listar_usuarios_por_rol(Rol::Admin).unwrap().is_empty());
+
+        // `creado_por` se resuelve por la fila real de `usuarios` o no se pone;
+        // el admin del dispositivo no tiene fila aqui.
+        assert_eq!(db.id_usuario("PROFE").unwrap(), Some(profe.id));
+        assert_eq!(db.id_usuario("admin").unwrap(), None);
+        drop(db);
         limpiar_db(&path);
     }
 }

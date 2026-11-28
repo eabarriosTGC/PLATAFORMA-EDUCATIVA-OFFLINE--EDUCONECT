@@ -26,7 +26,7 @@ use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation}
 use tower::{Layer, Service};
 
 use crate::db::Database;
-use crate::models::{ApiError, AuthClaims, AuthUser, LoginPayload, LoginResponse};
+use crate::models::{ApiError, AuthClaims, AuthUser, LoginPayload, LoginResponse, Rol};
 
 /// Capa de autenticación JWT.
 #[derive(Clone)]
@@ -92,6 +92,7 @@ where
                             let mut req = req;
                             req.extensions_mut().insert(AuthUser {
                                 usuario: claims.sub.clone(),
+                                rol: claims.rol.clone(),
                             });
                             inner.call(req).await
                         }
@@ -135,8 +136,22 @@ where
 
 // ── JWT ───────────────────────────────────────────────────────────────
 
-/// Crea un JWT con expiración de 24 horas.
+/// Crea un JWT con expiración de 24 horas, sin rol.
+///
+/// Es el token del admin del dispositivo (`/admin/login`): idéntico antes y
+/// después de esta unidad, para que los tokens ya emitidos sigan valiendo.
 pub fn create_token(usuario: &str, secret: &str) -> Result<String, jsonwebtoken::errors::Error> {
+    create_token_con_rol(usuario, None, secret)
+}
+
+/// Crea un JWT con expiración de 24 horas declarando el rol (S6).
+///
+/// `rol: None` produce el token del admin del dispositivo.
+pub fn create_token_con_rol(
+    usuario: &str,
+    rol: Option<&str>,
+    secret: &str,
+) -> Result<String, jsonwebtoken::errors::Error> {
     let now = Utc::now();
     let exp = (now + chrono::Duration::hours(24)).timestamp() as usize;
     let iat = now.timestamp() as usize;
@@ -145,6 +160,7 @@ pub fn create_token(usuario: &str, secret: &str) -> Result<String, jsonwebtoken:
         sub: usuario.to_string(),
         exp,
         iat,
+        rol: rol.map(|r| r.to_string()),
     };
 
     encode(
@@ -173,6 +189,95 @@ pub fn decode_token(token: &str, secret: &str) -> Result<AuthClaims, jsonwebtoke
 
 fn auth_error_response(code: StatusCode, msg: &str) -> Response {
     (code, Json(ApiError { error: msg.into() })).into_response()
+}
+
+// ── Guardia de rol ────────────────────────────────────────────────────
+
+/// Ámbito protegido: qué roles pueden atravesar la guardia.
+#[derive(Clone, Copy, Debug)]
+pub enum Ambito {
+    /// `/api/profesor/*`: cualquier token válido, salvo estudiante (S1, S2).
+    Profesor,
+    /// Alta de docentes: solo el admin del dispositivo (S1).
+    Admin,
+}
+
+impl Ambito {
+    fn permite(self, rol: Option<&str>) -> bool {
+        match self {
+            // Un estudiante no administra la plataforma ni la nómina.
+            Ambito::Profesor => rol != Some("estudiante"),
+            // `None` es el token de `/admin/login` emitido hoy y antes de esta
+            // unidad: debe seguir entrando igual que siempre.
+            Ambito::Admin => matches!(rol, None | Some("admin")),
+        }
+    }
+}
+
+/// Guardia de rol, pequeña y en un solo sitio.
+///
+/// Se aplica **dentro** de `AuthLayer`: cuando corre, el JWT ya está validado y
+/// `AuthUser` ya está en las extensiones. `AuthLayer` solo comprueba la firma y
+/// la expiración; esta guardia es la que mira el rol.
+#[derive(Clone)]
+pub struct RolLayer {
+    ambito: Ambito,
+}
+
+impl RolLayer {
+    pub fn new(ambito: Ambito) -> Self {
+        Self { ambito }
+    }
+}
+
+impl<S> Layer<S> for RolLayer {
+    type Service = RolMiddleware<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        RolMiddleware {
+            inner,
+            ambito: self.ambito,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RolMiddleware<S> {
+    inner: S,
+    ambito: Ambito,
+}
+
+impl<S> Service<Request> for RolMiddleware<S>
+where
+    S: Service<Request, Response = Response> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request) -> Self::Future {
+        let mut inner = self.inner.clone();
+        let rol = req
+            .extensions()
+            .get::<AuthUser>()
+            .and_then(|u| u.rol.clone());
+
+        if !self.ambito.permite(rol.as_deref()) {
+            // 403: el token es válido, pero este rol no tiene esta sección.
+            return Box::pin(async move {
+                Ok(auth_error_response(
+                    StatusCode::FORBIDDEN,
+                    "Este rol no tiene acceso a esta sección",
+                ))
+            });
+        }
+        Box::pin(async move { inner.call(req).await })
+    }
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────
@@ -222,8 +327,11 @@ pub async fn login_handler(
 
     Ok(Json(LoginResponse {
         token,
-        usuario: payload.usuario,
+        usuario: payload.usuario.clone(),
         expira_en: exp,
+        // El admin del dispositivo no vive en `usuarios`: no tiene nombre propio.
+        nombre: payload.usuario,
+        rol: Rol::Admin.as_str().to_string(),
     }))
 }
 

@@ -45,12 +45,18 @@ pub struct LoginPayload {
     pub password: String,
 }
 
-/// Respuesta de login exitoso
+/// Respuesta de login exitoso.
+///
+/// `rol` y `nombre` son aditivos: los frontends existentes los ignoran. El rol
+/// va en el cuerpo además de en el token para que la pantalla sepa qué mostrar
+/// sin decodificar el JWT.
 #[derive(Debug, Clone, Serialize)]
 pub struct LoginResponse {
     pub token: String,
     pub usuario: String,
     pub expira_en: i64,
+    pub rol: String,
+    pub nombre: String,
 }
 
 /// Claims del JWT (contenido del token)
@@ -62,12 +68,98 @@ pub struct AuthClaims {
     pub exp: usize,
     /// Emitido en (timestamp Unix)
     pub iat: usize,
+    /// Rol del usuario (S6). `None` en los tokens del admin del dispositivo:
+    /// los emitidos por `/admin/login` antes y después de esta unidad no llevan
+    /// rol, y deben seguir decodificando y autenticando igual.
+    #[serde(default)]
+    pub rol: Option<String>,
 }
 
 /// Usuario autenticado, inyectado en handlers protegidos.
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     pub usuario: String,
+    /// `None` cuando el token no declara rol (admin del dispositivo).
+    pub rol: Option<String>,
+}
+
+// ── Dominio: Usuarios y roles ─────────────────────────────────────────
+
+/// Rol de una persona. Un rol por persona (S6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Rol {
+    Estudiante,
+    Docente,
+    Admin,
+}
+
+impl Rol {
+    /// Texto que viaja en el JWT y en la columna `usuarios.rol`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Rol::Estudiante => "estudiante",
+            Rol::Docente => "docente",
+            Rol::Admin => "admin",
+        }
+    }
+}
+
+impl TryFrom<&str> for Rol {
+    type Error = String;
+
+    /// Rechaza cualquier valor fuera de los tres roles. La base impone el mismo
+    /// `CHECK`: un rol desconocido no puede entrar por ninguna de las dos vías.
+    fn try_from(valor: &str) -> Result<Self, Self::Error> {
+        match valor {
+            "estudiante" => Ok(Rol::Estudiante),
+            "docente" => Ok(Rol::Docente),
+            "admin" => Ok(Rol::Admin),
+            otro => Err(format!("Rol desconocido: '{otro}'")),
+        }
+    }
+}
+
+impl std::str::FromStr for Rol {
+    type Err = String;
+
+    fn from_str(valor: &str) -> Result<Self, Self::Err> {
+        Rol::try_from(valor)
+    }
+}
+
+/// Cuenta de estudiante o docente, tal como sale de la API.
+///
+/// Nunca incluye `credencial_hash`: el hash no se serializa ni se devuelve.
+#[derive(Debug, Clone, Serialize)]
+pub struct Usuario {
+    pub id: i64,
+    pub usuario: String,
+    pub nombre: String,
+    /// Grado que cursa el alumno. `None` en docentes y admins.
+    pub grado: Option<String>,
+    /// Lengua de trabajo del alumno ('es', 'wayuunaiki'). `None` = sin declarar.
+    pub idioma: Option<String>,
+    pub rol: Rol,
+    pub estado: String,
+    pub creado_en: String,
+}
+
+/// Payload de alta de cuenta.
+///
+/// El rol no viaja en el cuerpo: lo fija la ruta (admin → docente, docente →
+/// estudiante, auto-registro → estudiante), así nadie se auto-asigna otro rol.
+/// `grado` e `idioma` son opcionales y solo se guardan para estudiantes: en un
+/// docente o admin se ignoran.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NuevoUsuario {
+    pub usuario: String,
+    pub nombre: String,
+    pub password: String,
+    #[serde(default)]
+    pub grado: Option<String>,
+    #[serde(default)]
+    pub idioma: Option<String>,
 }
 
 /// Administrador almacenado en BD
@@ -89,4 +181,41 @@ pub struct ArchivoResponse {
     pub ruta_archivo: String,
     pub tamano: i64,
     pub mime_type: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rol_serializa_en_minusculas_y_rechaza_desconocidos() {
+        // S6: el rol es uno de tres y viaja en minusculas (JWT y columna `rol`).
+        for (rol, texto) in [
+            (Rol::Estudiante, "estudiante"),
+            (Rol::Docente, "docente"),
+            (Rol::Admin, "admin"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&rol).unwrap(),
+                format!("\"{texto}\"")
+            );
+            assert_eq!(rol.as_str(), texto);
+            assert_eq!(texto.parse::<Rol>().unwrap(), rol);
+            assert_eq!(Rol::try_from(texto).unwrap(), rol);
+        }
+
+        assert!("alumno".parse::<Rol>().is_err());
+        assert!(serde_json::from_str::<Rol>("\"alumno\"").is_err());
+        assert!(serde_json::from_str::<Rol>("\"Docente\"").is_err());
+    }
+
+    #[test]
+    fn claims_sin_rol_decodifican_como_none() {
+        // Un token emitido antes de esta unidad no trae `rol`: debe seguir
+        // decodificando (todos los tokens de /admin/login).
+        let claims: AuthClaims =
+            serde_json::from_str(r#"{"sub":"admin","exp":1,"iat":0}"#).unwrap();
+        assert_eq!(claims.sub, "admin");
+        assert_eq!(claims.rol, None);
+    }
 }

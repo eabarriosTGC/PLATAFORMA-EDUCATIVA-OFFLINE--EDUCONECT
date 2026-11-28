@@ -26,7 +26,8 @@ use tracing_subscriber::EnvFilter;
 
 use db::{Database, DbError, SearchResult};
 use models::{
-    ApiError, ArchivoResponse, Curso, LoginPayload, LoginResponse, NuevoProgreso, Progreso,
+    ApiError, ArchivoResponse, Curso, LoginPayload, LoginResponse, NuevoProgreso, NuevoUsuario,
+    Progreso, Rol, Usuario,
 };
 use quiz::{
     EntregaQuiz, PublicacionQuiz, Quiz, QuizPayload, QuizPublico, QuizResumen, ResultadoQuiz,
@@ -414,6 +415,9 @@ fn app(state: AppState) -> Router {
         .route("/api/cursos/{id}", get(obtener_curso))
         .route("/api/progreso", post(guardar_progreso))
         .route("/api/progreso/{usuario}", get(obtener_progreso_usuario))
+        // ── Cuentas (S1-S3): el estudiante se auto-registra y todos entran por aquí ──
+        .route("/api/usuarios", post(registrar_estudiante))
+        .route("/api/login", post(login_usuario))
         .route("/api/buscar", get(buscar))
         .route("/api/biblioteca", get(listar_biblioteca))
         // ── API módulos (filesystem scan) ──
@@ -446,6 +450,7 @@ fn app(state: AppState) -> Router {
             "/api/profesor",
             Router::new()
                 .route("/estudiantes", get(profesor_listar_estudiantes))
+                .route("/usuarios", post(profesor_crear_estudiante))
                 .route("/progreso", get(profesor_progreso_completo))
                 .route("/progreso/{usuario}", get(profesor_progreso_estudiante))
                 .route("/reporte", get(profesor_reporte))
@@ -455,6 +460,9 @@ fn app(state: AppState) -> Router {
                 .route("/quizzes/{id}", get(quiz_obtener).put(quiz_actualizar).delete(quiz_eliminar))
                 .route("/quizzes/{id}/publicacion", put(quiz_publicar))
                 .route("/quizzes/{id}/duplicar", post(quiz_duplicar))
+                // El estudiante no entra al panel docente: guardia de rol mínima,
+                // dentro de AuthLayer (que ya validó el token).
+                .layer(auth::RolLayer::new(auth::Ambito::Profesor))
                 .layer(auth::AuthLayer::new(state.db.jwt_secret.clone())),
         )
         // ── Admin: /admin/login es PÚBLICO; el resto va DENTRO del nest protegido ──
@@ -464,6 +472,15 @@ fn app(state: AppState) -> Router {
             Router::new()
                 .route("/dashboard", get(admin_dashboard))
                 .route("/estadisticas", get(admin_estadisticas))
+                // S1: el admin del dispositivo crea las cuentas de docente.
+                // La guardia solo cubre esta sección: el resto de `/admin` sigue
+                // con la misma autorización que antes.
+                .nest(
+                    "/usuarios",
+                    Router::new()
+                        .route("/", get(admin_listar_docentes).post(admin_crear_docente))
+                        .layer(auth::RolLayer::new(auth::Ambito::Admin)),
+                )
                 .nest(
                     "/contenido",
                     Router::new()
@@ -1400,6 +1417,107 @@ async fn generar_thumbnails_lote(
     Ok(Json(resultado.map_err(|e| err_500(&e))?))
 }
 
+// ── handlers de cuentas (S1-S3) ───────────────────────────────────────
+
+/// POST /api/usuarios — auto-registro del estudiante (S3).
+///
+/// El rol lo fija la ruta, nunca el cuerpo: `estudiante` y `creado_por = NULL`
+/// (se registró solo). Un docente crea estudiantes por la ruta del profesor.
+async fn registrar_estudiante(
+    State(state): State<AppState>,
+    Json(payload): Json<NuevoUsuario>,
+) -> Result<(StatusCode, Json<Usuario>), (StatusCode, Json<ApiError>)> {
+    state
+        .db
+        .crear_usuario(&payload, Rol::Estudiante, None)
+        .map(|u| (StatusCode::CREATED, Json(u)))
+        .map_err(map_db_error)
+}
+
+/// POST /api/login — autentica a un docente o estudiante contra `usuarios` (S3).
+///
+/// Emite un JWT con `sub = usuario` y `rol`. El token del admin del dispositivo
+/// sale de `/admin/login`, que no cambia.
+async fn login_usuario(
+    State(state): State<AppState>,
+    Json(payload): Json<LoginPayload>,
+) -> Result<Json<LoginResponse>, (StatusCode, Json<ApiError>)> {
+    let cuenta = state
+        .db
+        .autenticar_usuario(&payload.usuario, &payload.password)
+        .map_err(|e| match e {
+            // Credencial inválida o cuenta inactiva: 401. El mensaje ya no
+            // distingue usuario de contraseña (lo garantiza la capa de datos).
+            DbError::Validacion(msg) => error_response(StatusCode::UNAUTHORIZED, msg),
+            otro => map_db_error(otro),
+        })?;
+
+    let token = auth::create_token_con_rol(
+        &cuenta.usuario,
+        Some(cuenta.rol.as_str()),
+        &state.db.jwt_secret,
+    )
+    .map_err(|e| err_500(&format!("Error al generar token: {e}")))?;
+
+    Ok(Json(LoginResponse {
+        token,
+        usuario: cuenta.usuario,
+        expira_en: (Utc::now() + chrono::Duration::hours(24)).timestamp(),
+        rol: cuenta.rol.as_str().to_string(),
+        nombre: cuenta.nombre,
+    }))
+}
+
+/// POST /admin/usuarios — el admin del dispositivo crea un docente (S1).
+///
+/// El rol es siempre `docente`: no se toma del cuerpo, así el admin no crea
+/// estudiantes ni admins por esta vía.
+async fn admin_crear_docente(
+    user: models::AuthUser,
+    State(state): State<AppState>,
+    Json(payload): Json<NuevoUsuario>,
+) -> Result<(StatusCode, Json<Usuario>), (StatusCode, Json<ApiError>)> {
+    // `creado_por` solo si el token corresponde a una fila de `usuarios`; un
+    // token de admin no la tiene y queda NULL (no se inventa un id).
+    let creado_por = state.db.id_usuario(&user.usuario).map_err(map_db_error)?;
+    state
+        .db
+        .crear_usuario(&payload, Rol::Docente, creado_por)
+        .map(|u| (StatusCode::CREATED, Json(u)))
+        .map_err(map_db_error)
+}
+
+/// GET /admin/usuarios — los docentes del dispositivo (S1).
+async fn admin_listar_docentes(
+    _user: models::AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    let docentes = state
+        .db
+        .listar_usuarios_por_rol(Rol::Docente)
+        .map_err(map_db_error)?;
+    Ok(Json(serde_json::json!({ "usuarios": docentes })))
+}
+
+/// POST /api/profesor/usuarios — el docente crea un estudiante (S2).
+///
+/// Es la **excepción**: el niño que no puede registrarse por sus propios
+/// medios. El rol es siempre `estudiante` y la contraseña la elige el docente
+/// si el niño no puede (S3). `creado_por` es la fila del docente autenticado si
+/// existe; si no (token de admin), NULL.
+async fn profesor_crear_estudiante(
+    user: models::AuthUser,
+    State(state): State<AppState>,
+    Json(payload): Json<NuevoUsuario>,
+) -> Result<(StatusCode, Json<Usuario>), (StatusCode, Json<ApiError>)> {
+    let creado_por = state.db.id_usuario(&user.usuario).map_err(map_db_error)?;
+    state
+        .db
+        .crear_usuario(&payload, Rol::Estudiante, creado_por)
+        .map(|u| (StatusCode::CREATED, Json(u)))
+        .map_err(map_db_error)
+}
+
 // ── handlers admin ────────────────────────────────────────────────────
 
 async fn admin_login(
@@ -1439,8 +1557,11 @@ async fn admin_login(
     })?;
     Ok(Json(LoginResponse {
         token,
-        usuario: payload.usuario,
+        usuario: payload.usuario.clone(),
         expira_en: (Utc::now() + chrono::Duration::hours(24)).timestamp(),
+        // El admin del dispositivo no vive en `usuarios`: no tiene nombre propio.
+        nombre: payload.usuario,
+        rol: Rol::Admin.as_str().to_string(),
     }))
 }
 
@@ -2379,6 +2500,564 @@ mod http_degradacion {
                 "{uri} debe conservar su 404, no heredar el 503"
             );
         }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+// ══════════════════════════════════╡═══════════
+//  Tests HTTP de cuentas y roles (T3, S1-S6)
+// ══════════════════════════════════╡═══════════
+
+#[cfg(all(test, not(feature = "zim")))]
+mod http_usuarios {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use tower::ServiceExt;
+
+    const PASSWORD_INICIAL: &str = "test-password-segura-1234";
+
+    /// Ejercita el router real: (estado, cuerpo crudo).
+    async fn pedir(
+        router: &Router,
+        metodo: &str,
+        uri: &str,
+        token: Option<&str>,
+        cuerpo: Option<serde_json::Value>,
+    ) -> (StatusCode, String) {
+        let mut builder = Request::builder()
+            .method(metodo)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(t) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        let request = match cuerpo {
+            Some(json) => builder.body(Body::from(json.to_string())),
+            None => builder.body(Body::empty()),
+        }
+        .expect("peticion HTTP construible");
+
+        let respuesta = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("el router debe responder");
+        let estado = respuesta.status();
+        let bytes = axum::body::to_bytes(respuesta.into_body(), usize::MAX)
+            .await
+            .expect("cuerpo legible");
+        (estado, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn como_json(cuerpo: &str) -> serde_json::Value {
+        serde_json::from_str(cuerpo).unwrap_or_else(|e| panic!("JSON invalido: {cuerpo} ({e})"))
+    }
+
+    /// Token del admin del dispositivo, exactamente como lo emite `/admin/login`.
+    fn token_admin(state: &AppState) -> String {
+        auth::create_token("admin", &state.db.jwt_secret).expect("token de admin")
+    }
+
+    fn es_rechazo(estado: StatusCode) -> bool {
+        estado == StatusCode::UNAUTHORIZED || estado == StatusCode::FORBIDDEN
+    }
+
+    /// Alta por auto-registro seguida de login: devuelve el token emitido.
+    async fn registrarse_y_entrar(
+        router: &Router,
+        usuario: &str,
+        nombre: &str,
+        password: &str,
+    ) -> String {
+        let (estado, cuerpo) = pedir(
+            router,
+            "POST",
+            "/api/usuarios",
+            None,
+            Some(serde_json::json!({
+                "usuario": usuario, "nombre": nombre, "password": password
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "alta de {usuario}: {cuerpo}");
+
+        let (estado, cuerpo) = pedir(
+            router,
+            "POST",
+            "/api/login",
+            None,
+            Some(serde_json::json!({ "usuario": usuario, "password": password })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "login de {usuario}: {cuerpo}");
+        como_json(&cuerpo)["token"]
+            .as_str()
+            .expect("la respuesta de login debe traer token")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn auto_registro_crea_estudiante_con_grado_sin_hash() {
+        // S3: el estudiante se auto-registra; la identidad es el usuario.
+        // S6: el rol no puede venir del cuerpo.
+        let (state, dir) = AppState::for_test("usr-autoregistro");
+        let db = state.db.clone();
+        let router = app(state);
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/api/usuarios",
+            None,
+            Some(serde_json::json!({
+                "usuario": "Ana.Perez",
+                "nombre": "Ana Perez",
+                "password": "clave1",
+                "grado": "5°",
+                "idioma": "wayuunaiki"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "cuerpo: {cuerpo}");
+        let json = como_json(&cuerpo);
+        assert_eq!(json["usuario"], "ana.perez");
+        assert_eq!(json["nombre"], "Ana Perez");
+        assert_eq!(json["rol"], "estudiante");
+        assert_eq!(json["estado"], "activo");
+        assert_eq!(json["grado"], "5°");
+        assert_eq!(json["idioma"], "wayuunaiki");
+        assert!(
+            !cuerpo.contains("credencial_hash") && !cuerpo.contains("hash"),
+            "la respuesta no debe exponer el hash: {cuerpo}"
+        );
+
+        // Un `rol` en el cuerpo se ignora: la ruta siempre crea estudiantes.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/api/usuarios",
+            None,
+            Some(serde_json::json!({
+                "usuario": "listillo", "nombre": "Listillo", "password": "clave2",
+                "rol": "docente"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "cuerpo: {cuerpo}");
+        assert_eq!(como_json(&cuerpo)["rol"], "estudiante");
+        assert!(
+            db.listar_usuarios_por_rol(Rol::Docente).unwrap().is_empty(),
+            "nadie se auto-asigna docente"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn auto_registro_duplicado_devuelve_error_sin_crear_filas() {
+        // S3: `usuario` es la credencial unica, sin distinguir mayusculas.
+        let (state, dir) = AppState::for_test("usr-duplicado");
+        let db = state.db.clone();
+        let router = app(state);
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/api/usuarios",
+            None,
+            Some(serde_json::json!({
+                "usuario": "juan", "nombre": "Juan Perez", "password": "clave1"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "cuerpo: {cuerpo}");
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/api/usuarios",
+            None,
+            Some(serde_json::json!({
+                "usuario": "JUAN", "nombre": "Otro Juan", "password": "clave2"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::UNPROCESSABLE_ENTITY, "cuerpo: {cuerpo}");
+        assert_eq!(
+            como_json(&cuerpo)["error"],
+            "Ya existe una cuenta con ese usuario"
+        );
+        assert_eq!(
+            db.listar_usuarios_por_rol(Rol::Estudiante).unwrap().len(),
+            1,
+            "el alta rechazada no deja filas"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn login_devuelve_token_con_rol_y_errores_no_filtrados() {
+        // S3: la autenticacion del estudiante es por usuario y contrasena.
+        let (state, dir) = AppState::for_test("usr-login");
+        let secret = state.db.jwt_secret.clone();
+        let router = app(state);
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/api/usuarios",
+            None,
+            Some(serde_json::json!({
+                "usuario": "luis", "nombre": "Luis Wayuu", "password": "abcd"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "cuerpo: {cuerpo}");
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/api/login",
+            None,
+            Some(serde_json::json!({ "usuario": "  LUIS ", "password": "abcd" })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "cuerpo: {cuerpo}");
+        let json = como_json(&cuerpo);
+        assert_eq!(json["usuario"], "luis");
+        assert_eq!(json["nombre"], "Luis Wayuu");
+        assert_eq!(json["rol"], "estudiante");
+        assert!(json["expira_en"].as_i64().unwrap_or(0) > 0);
+
+        let claims = auth::decode_token(json["token"].as_str().unwrap(), &secret)
+            .expect("el token emitido debe decodificar");
+        assert_eq!(claims.sub, "luis");
+        assert_eq!(claims.rol.as_deref(), Some("estudiante"));
+
+        // Contrasena incorrecta y usuario inexistente: mismo 401 y mismo mensaje.
+        let (estado_malo, cuerpo_malo) = pedir(
+            &router,
+            "POST",
+            "/api/login",
+            None,
+            Some(serde_json::json!({ "usuario": "luis", "password": "zzzz" })),
+        )
+        .await;
+        let (estado_otro, cuerpo_otro) = pedir(
+            &router,
+            "POST",
+            "/api/login",
+            None,
+            Some(serde_json::json!({ "usuario": "nadie", "password": "zzzz" })),
+        )
+        .await;
+        assert_eq!(estado_malo, StatusCode::UNAUTHORIZED);
+        assert_eq!(estado_otro, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            como_json(&cuerpo_malo)["error"],
+            como_json(&cuerpo_otro)["error"],
+            "el login no puede decir si fallo el usuario o la contrasena"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn token_de_estudiante_rechazado_en_rutas_de_profesor() {
+        // S1/S6: el rol viaja en el token y el estudiante no entra al panel docente.
+        let (state, dir) = AppState::for_test("usr-guardia-estudiante");
+        let router = app(state);
+
+        let token = registrarse_y_entrar(&router, "nino", "Nino", "clave1").await;
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "GET",
+            "/api/profesor/estudiantes",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert!(
+            es_rechazo(estado),
+            "/api/profesor/estudiantes debe rechazar al estudiante (recibido {estado}): {cuerpo}"
+        );
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/api/profesor/usuarios",
+            Some(&token),
+            Some(serde_json::json!({
+                "usuario": "otro", "nombre": "Otro", "password": "clave2"
+            })),
+        )
+        .await;
+        assert!(
+            es_rechazo(estado),
+            "un estudiante no da de alta cuentas (recibido {estado}): {cuerpo}"
+        );
+
+        // Sin token sigue siendo 401, como siempre.
+        let (estado, _) = pedir(&router, "GET", "/api/profesor/estudiantes", None, None).await;
+        assert_eq!(estado, StatusCode::UNAUTHORIZED);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn token_de_admin_sigue_entrando_igual_que_antes() {
+        // Diferencial: los tokens de /admin/login (sin rol) no cambian de comportamiento.
+        let (state, dir) = AppState::for_test("usr-admin-viejo");
+        let secret = state.db.jwt_secret.clone();
+        let token = token_admin(&state);
+        let router = app(state);
+
+        let claims = auth::decode_token(&token, &secret).unwrap();
+        assert_eq!(claims.rol, None, "el token del admin no lleva rol");
+
+        for uri in [
+            "/admin/dashboard",
+            "/admin/estadisticas",
+            "/api/profesor/estudiantes",
+        ] {
+            let (estado, cuerpo) = pedir(&router, "GET", uri, Some(&token), None).await;
+            assert_eq!(estado, StatusCode::OK, "{uri} debe seguir abierta: {cuerpo}");
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn admin_login_conserva_forma_y_mensajes() {
+        // Diferencial: /admin/login no cambia (exito, 401 y rate limit intactos).
+        let (state, dir) = AppState::for_test("usr-admin-login");
+        let secret = state.db.jwt_secret.clone();
+        let router = app(state);
+        let addr: SocketAddr = "127.0.0.1:5599".parse().unwrap();
+
+        // Tres peticiones desde la misma IP: el limite es 5 por minuto.
+        let conectar = |cuerpo: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/admin/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(addr))
+                .body(Body::from(cuerpo.to_string()))
+                .expect("peticion construible")
+        };
+
+        let respuesta = router
+            .clone()
+            .oneshot(conectar(serde_json::json!({
+                "usuario": "admin", "password": PASSWORD_INICIAL
+            })))
+            .await
+            .expect("el router debe responder");
+        assert_eq!(respuesta.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(respuesta.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let cuerpo = String::from_utf8_lossy(&bytes).into_owned();
+        let json = como_json(&cuerpo);
+        assert_eq!(json["usuario"], "admin");
+        assert_eq!(json["rol"], "admin");
+        assert_eq!(json["nombre"], "admin");
+        assert!(json["expira_en"].as_i64().unwrap_or(0) > 0);
+        let claims = auth::decode_token(json["token"].as_str().unwrap(), &secret).unwrap();
+        assert_eq!(claims.sub, "admin");
+        assert_eq!(claims.rol, None, "el token del admin sigue sin rol");
+
+        // Mismo 401 para contrasena incorrecta y usuario inexistente.
+        let respuesta = router
+            .clone()
+            .oneshot(conectar(serde_json::json!({
+                "usuario": "admin", "password": "incorrecta"
+            })))
+            .await
+            .unwrap();
+        assert_eq!(respuesta.status(), StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(respuesta.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mala_clave = como_json(&String::from_utf8_lossy(&bytes));
+
+        let respuesta = router
+            .clone()
+            .oneshot(conectar(serde_json::json!({
+                "usuario": "nadie", "password": "incorrecta"
+            })))
+            .await
+            .unwrap();
+        assert_eq!(respuesta.status(), StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(respuesta.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let desconocido = como_json(&String::from_utf8_lossy(&bytes));
+
+        assert_eq!(mala_clave["error"], "Credenciales inválidas");
+        assert_eq!(desconocido["error"], "Credenciales inválidas");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn admin_crea_docente_y_un_estudiante_no_puede() {
+        // S1: el admin del dispositivo crea los docentes; nadie mas.
+        let (state, dir) = AppState::for_test("usr-admin-alta");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        // `grado` en el cuerpo se ignora: un docente no cursa grado.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/admin/usuarios",
+            Some(&admin),
+            Some(serde_json::json!({
+                "usuario": "profe",
+                "nombre": "Profe Uno",
+                "password": "clave1",
+                "grado": "5°",
+                "idioma": "es"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "cuerpo: {cuerpo}");
+        let creado = como_json(&cuerpo);
+        assert_eq!(creado["rol"], "docente");
+        assert_eq!(creado["grado"], serde_json::Value::Null);
+        assert_eq!(creado["idioma"], serde_json::Value::Null);
+        assert!(!cuerpo.contains("credencial_hash"), "cuerpo: {cuerpo}");
+
+        let (estado, cuerpo) = pedir(&router, "GET", "/admin/usuarios", Some(&admin), None).await;
+        assert_eq!(estado, StatusCode::OK, "cuerpo: {cuerpo}");
+        let listado = como_json(&cuerpo);
+        let docentes = listado["usuarios"].as_array().expect("lista de usuarios");
+        assert_eq!(docentes.len(), 1);
+        assert_eq!(docentes[0]["usuario"], "profe");
+
+        // Un estudiante no puede dar de alta docentes.
+        let token_estudiante =
+            registrarse_y_entrar(&router, "curioso", "Curioso", "clave2").await;
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/admin/usuarios",
+            Some(&token_estudiante),
+            Some(serde_json::json!({
+                "usuario": "colado", "nombre": "Colado", "password": "clave3"
+            })),
+        )
+        .await;
+        assert!(
+            es_rechazo(estado),
+            "un estudiante no crea docentes (recibido {estado}): {cuerpo}"
+        );
+        assert_eq!(
+            db.listar_usuarios_por_rol(Rol::Docente).unwrap().len(),
+            1,
+            "el rechazo no crea filas"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn docente_crea_estudiante_y_registra_quien_lo_dio_de_alta() {
+        // S2: el docente crea al alumno que no puede registrarse solo.
+        let (state, dir) = AppState::for_test("usr-docente-alta");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/admin/usuarios",
+            Some(&admin),
+            Some(serde_json::json!({
+                "usuario": "profe", "nombre": "Profe Uno", "password": "clave1"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "cuerpo: {cuerpo}");
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/api/login",
+            None,
+            Some(serde_json::json!({ "usuario": "profe", "password": "clave1" })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "cuerpo: {cuerpo}");
+        let json = como_json(&cuerpo);
+        assert_eq!(json["rol"], "docente");
+        let token_profe = json["token"].as_str().unwrap().to_string();
+
+        // El docente sigue entrando a su panel (no es estudiante).
+        let (estado, cuerpo) = pedir(
+            &router,
+            "GET",
+            "/api/profesor/estudiantes",
+            Some(&token_profe),
+            None,
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "cuerpo: {cuerpo}");
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/api/profesor/usuarios",
+            Some(&token_profe),
+            Some(serde_json::json!({
+                "usuario": "nino",
+                "nombre": "Nino Wayuu",
+                "password": "abcd",
+                "grado": "3°",
+                "idioma": "wayuunaiki"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "cuerpo: {cuerpo}");
+        let creado = como_json(&cuerpo);
+        assert_eq!(creado["rol"], "estudiante");
+        assert_eq!(creado["grado"], "3°");
+        assert_eq!(creado["idioma"], "wayuunaiki");
+
+        let id_profe = db.id_usuario("profe").unwrap().expect("fila del docente");
+        let creado_por: Option<i64> = {
+            let conn = db.conn().unwrap();
+            conn.query_row(
+                "SELECT creado_por FROM usuarios WHERE usuario='nino'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            creado_por,
+            Some(id_profe),
+            "el alta por docente guarda quien la hizo"
+        );
+
+        // El alumno recien creado puede entrar por su cuenta.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/api/login",
+            None,
+            Some(serde_json::json!({ "usuario": "nino", "password": "abcd" })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "cuerpo: {cuerpo}");
+        assert_eq!(como_json(&cuerpo)["rol"], "estudiante");
 
         let _ = std::fs::remove_dir_all(dir);
     }

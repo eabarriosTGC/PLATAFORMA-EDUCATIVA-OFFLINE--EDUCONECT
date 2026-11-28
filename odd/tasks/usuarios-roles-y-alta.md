@@ -1,0 +1,195 @@
+# Usuarios, roles y alta de cuentas
+
+**Unidad:** DEV2 — identidad mínima para profesor y estudiante.
+**Rama:** `feat/dev2-profesor-alumno`.
+**Autorización:** el humano aprobó explícitamente implementar el esquema sin esperar G1/G0 (`L2`). Esto
+**rompe a sabiendas** dos reglas del contrato: `S3` (revisión de los tres sobre `src/models.rs` y toda
+migración) y `modelo-educativo.md:158` («Ninguna unidad de esquema debe empezar sin G0 y G1»). Queda
+anotado para que la revisión de `S3` ocurra **antes del merge**, no antes de escribir.
+
+---
+
+## Specs
+
+**S1.** El administrador del dispositivo crea las cuentas de docente.
+> «el admin crea el docente» (`L2`)
+
+**S2.** El docente **no** crea estudiantes por defecto. Puede hacerlo sólo como excepción, cuando un niño no
+puede registrarse por sus propios medios.
+> «el docente no creará estudiantes directamente, pero puede. Es decir, solo cuando un niño no pueda hacerlo
+> por sus medios» (`L2`)
+
+**S3.** Los estudiantes se auto-registran con **usuario y contraseña**. El nombre visible puede repetirse:
+la identidad es el usuario, no el nombre. Si el estudiante no puede elegir contraseña, la pone el docente.
+> «Lo estudiantes podrán crear su usuario» (`L2`)
+> «La autenticación del estudiante será por usuario... Puede haber estudiantes con el mismo nombre. La
+> contraseña puede ser lo que ellos decidan poner, o lo que el profesor vea viable si no ve al estudiante
+> capaz.» (`L4`)
+
+**S4.** Un estudiante es estudiante para **todos** los docentes. No hay paredes ni grupos por docente: un
+estudiante registrado puede participar en cualquier actividad de cualquier docente.
+> «serán estudiantes para todos los profesores, por ende no existirán paredes, como las de grupos para dicho
+> profesor, un estudiante registrado puede participar en cualquier actividad de cualquier profesor» (`L2`)
+
+**S5.** Al docente se le muestran los estudiantes **que participaron en la actividad que él realizó**.
+> «al profesor le aparecerán los estudiantes que participaron en esa actividad que realizó» (`L2`)
+
+**S6.** El rol vive en el usuario: un rol por persona.
+> «En el usuario: un rol por persona» (`L2`)
+
+**S7.** Campos del estudiante: `usuario`, `nombre`, `grado`, `idioma`, contraseña y `estado`. **No** hay
+campo de institución ni datos personales de menores.
+> «Más adelante aclararemos los campos que requiere el estudiante y profesor» (`L2`)
+> «No guarda ni se manejan registro acerca de lo estudiantes o profesores en la nube, todo es local y lo
+> maneja cada institución por aparte.» (`L6`)
+
+El docente tiene los mismos campos salvo `grado` e `idioma`, que quedan NULL: un docente no cursa grado.
+
+**S8.** El estudiante modifica su `grado` y su `idioma` desde su perfil, cuando quiera.
+> «Los campos Grado E idioma el estudiante puede modificarlos cada que quiera en su perfil.» (`L7`)
+
+**S9.** El admin crea las credenciales del docente con usuario, nombre y contraseña. El docente modifica su
+**propio** perfil: todo menos `usuario`.
+> «El admin podrá crear las credenciales del profesor, de usuario, nombre y contraseña, el profesor podrá
+> modificar todo menos usuario.» (`L7`)
+
+**S10.** El admin puede reasignar la contraseña de cualquier estudiante o docente que la haya olvidado. Ya
+autenticado, cada uno cambia su propia contraseña cuando quiera.
+> «el admin podrá cambiar la contraseña del estudiante o profesor en caso de estos la olviden (cuando estos
+> logren iniciar sesion, podrán cambiarla a su antojo)» (`L7`)
+
+**S11.** El docente consulta la lista de **todos** los estudiantes, busca por usuario y puede **establecer
+una contraseña de emergencia** a un alumno. Esa acción es sólo un POST: **no abre sesión como el alumno**.
+El alumno entra con esa clave y la cambia.
+> «creo que sería buena idea que el profesor tambíen pueda consultar la lista de todos los estudiantes,
+> buscar por usuario y en caso de que un estudiante requiera cambiar su contraseña, el profesor pueda
+> ayudarlo (si es muy temprano para implementarlo aún, tenlo presente).» (`L7`)
+> «podrá darle a un botón que diga establecer contraseña de emergencia. Esto solo hará un post pero no habrá
+> inicio de sesión; entonces el estudiante podrá iniciar sesión y cambiar su contraseña como le parezca. Lo
+> ideal es que el admin no tenga que solucionar el problema de cada estudiante» (`L8`)
+
+**S12.** Mientras la contraseña vigente sea de emergencia, el login del alumno informa que debe cambiarla, y
+al cambiarla la marca se apaga.
+> «entonces el estudiante podrá iniciar sesión y cambiar su contraseña como le parezca» (`L8`)
+
+### Notas de diseño que estas specs obligan
+
+- **`usuario` es inmutable para todos**, incluido el admin. Cambiarlo es cambiar de persona: los intentos
+  pasados dejarían de corresponder a quien los hizo.
+- **Cambio de contraseña propio exige la contraseña actual.** Sin eso, una sesión abierta en una tablet
+  compartida alcanza para apropiarse de la cuenta para siempre.
+- **Reasignación por admin queda auditada** en `credencial_actualizada_en` / `credencial_actualizada_por`.
+  Es el único acto del sistema que permite entrar como otra persona sin saber su clave.
+- **La contraseña de emergencia no elimina el riesgo; lo hace visible.** Que el docente no abra sesión en
+  la UI no cambia que, si estableció la clave, la conoce. Lo que sí cambia con S11+S12:
+  1. el acto queda auditado (`credencial_actualizada_por`, `credencial_actualizada_en`);
+  2. la cuenta queda marcada (`credencial_emergencia = 1`) hasta que el alumno cambie la clave;
+  3. el alumno es avisado al entrar y puede cerrar la puerta inmediatamente.
+
+  Lo que **no** se promete: que un docente no pueda entrar como el alumno mientras la marca está
+  encendida. Ningún diseño con clave conocida por tercero puede prometerlo. Si algún día una nota tiene
+  que ser incontestable, se consulta esa marca antes de aceptarla.
+- **Enforcement pendiente y anotado:** hoy la marca + el aviso al entrar son una invitación, no un
+  candado. Para que sea candado hay que bloquear las escrituras (progreso, intentos) mientras
+  `credencial_emergencia = 1`. Se decide más adelante; si se activa sin UI de cambio probada, un alumno
+  queda sin poder entregar nada.
+
+### Consecuencias que las specs obligan a resolver en el diseño
+
+- **S4 elimina `aulas` y `grupos` como concepto de agrupamiento para el docente.** Las reglas `E3`
+  (colecciones con `padre_id`), `E4` (membresías) y `E5` (asignación a un destino) **no se implementan en
+  esta unidad**. La actividad es abierta a todo estudiante registrado.
+- **S5 hace que la nómina se derive de los intentos, no del progreso.** Sin tabla `intentos` el docente
+  sigue sin nómina. Por eso esta unidad incluye el ledger, aunque `E7` figure como «falta concurrencia».
+- **S3 cierra la credencial del estudiante.** Hay usuario único y contraseña siempre. `usuario` es
+  `UNIQUE`; `nombre` es visible y se repite. Consecuencia de pantalla: **toda lista de alumnos debe mostrar
+  usuario + nombre**, o el docente no distingue dos «Juan Pérez».
+- **Riesgo que queda:** dos alumnos con nombres iguales y usuarios distintos son inconfundibles para el
+  sistema, pero no para el docente si la pantalla muestra sólo el nombre. Y una contraseña elegida por un
+  niño de 8 años se puede adivinar; el sistema no debe prometer más de lo que da.
+
+---
+
+## Tasks
+
+| ID | Tarea | Specs | Ruta | Commit |
+|---|---|---|---|---|
+| T1 | Migración `006_usuarios.sql`: `usuarios` + `intentos`, y su cableado en `db.rs` | S1-S7 | inline | sí |
+| T2 | `src/models.rs`: `Usuario`, `Rol`, `Intento` (requiere revisión `S3`) | S6 | inline | sí |
+| T3 | Alta de cuentas: admin crea docente, docente crea estudiante (excepción), estudiante se auto-registra | S1-S3 | inline | sí |
+| T4 | Persistir el intento en `quiz_estudiante_responder` (hoy no guarda nada) | S5 | inline | sí |
+| T5 | Endpoint docente: estudiantes que participaron en una actividad | S5 | inline | sí |
+| T6 | Tests: alta por cada rol, unicidad del nombre, intento persistido, nómina derivada de intentos | S1-S6 | inline | con T3-T5 |
+| T7 | Perfil y contraseña: alumno edita `grado`/`idioma`; docente edita su nombre; cambio de contraseña propio con verificación de la actual; reasignación por admin auditada | S8-S10 | inline | sí |
+| T8 | Listado y búsqueda de estudiantes para el docente (`GET /api/profesor/usuarios?q=`) | S11 | inline | sí |
+| T9 | Contraseña de emergencia: `POST /api/profesor/usuarios/{id}/credencial-emergencia` (sin sesión del alumno), marca `credencial_emergencia = 1`, auditada; el login informa `debe_cambiar_password` y el cambio propio apaga la marca | S11-S12 | inline | sí |
+
+---
+
+## Log
+
+**L1.** Solicitud original (verbatim):
+> «Bueno. De momento lo más esencial que debo hacer es deinifir cómo funcionará el rol de estudiantes y
+> profesor y cómo estos se crearán; así como preparar las herramientas para que el profesor pueda realizar
+> sus actividades y creo que para ello debo tocar la base de datos local, así como lo que conlleva, como la
+> api o model.rs»
+
+**L2.** Decisiones del humano (verbatim, 3 respuestas):
+> 1. «Quiero lo siguiente, el admin crea el docente, pero el docente no creará estudiantes directamente,
+> pero puede. Es decir, solo cuando un niño no pueda hacerlo por sus medios. Lo estudiantes podrán crear su
+> usuario y serán estudiantes para todos los profesores, por ende no existirán paredes, como las de grupos
+> para dicho profesor, un estudiante registrado puede participar en cualquier actividad de cualquier
+> profesor; al profesor le aparecerán los estudiantes que participaron en esa actividad que realizó. Más
+> adelante aclararemos los campos que requiere el estudiante y profesor.»
+> 2. «En el usuario: un rol por persona»
+> 3. «Implementa la migración de igual forma. He dado la información y ha sido aprobada.»
+
+**L3.** Riesgos advertidos al humano antes de la aprobación, y que siguen vigentes: las migraciones se
+ejecutan en cada arranque sin ledger (`db.rs:126-128`, `:136`, `:327-329`), así que toda sentencia de
+`006_usuarios.sql` debe ser idempotente y cualquier `ALTER` necesita guard manual; `src/main.rs` está
+reservado por Persona C / D-03; `src/models.rs` y las migraciones exigen revisión de los tres (`S3`).
+
+**L4.** Segunda ronda de decisiones del humano (verbatim):
+> «La autenticación del estudiante será por usuario... Puede haber estudiantes con el mismo nombre. La
+> contraseña puede ser lo que ellos decidan poner, o lo que el profesor vea viable si no ve al estudiante
+> capaz.»
+
+**L5.** Verificación ejecutable de `006_usuarios.sql` (python + sqlite3, dos pasadas y siete casos):
+idempotente, `UPDATE` sobre `intentos` aborta, `usuario` duplicado rechazado, nombre repetido aceptado,
+rol fuera de la lista rechazado, `credencial_hash` obligatorio, `numero > 0`, `clave_idempotencia` única y
+cascada de intentos al borrar el usuario. `cargo check --all-targets` exit 0.
+
+**L6.** Aclaración del humano sobre la nube y el alcance institucional (verbatim):
+> «La nube no nos afecta en nada. Esto es como una biblioteca virtual, la nube solo almacena nuevo
+> contenido para lo estudiantes, documentos, pdf, clases, etc. No guarda ni se manejan registro acerca de
+> lo estudiantes o profesores en la nube, todo es local y lo maneja cada institución por aparte.»
+
+Consecuencia de diseño: **no hay columna de institución ni de nodo.** Una institución = una instalación =
+una base local. El aislamiento entre instituciones lo da el despliegue. La nube sólo distribuye contenido.
+Decisión derivada: los campos del alumno son `usuario`, `nombre`, `grado`, `idioma`, contraseña y `estado`
+(S7); se descartó `institucion` y se descartaron datos personales de menores (nacimiento, dirección,
+contacto del acudiente, foto).
+
+**L7.** Tercera ronda de decisiones del humano (verbatim, tres puntos):
+> «Los campos Grado E idioma el estudiante puede modificarlos cada que quiera en su perfil.»
+> «El admin podrá crear las credenciales del profesor, de usuario, nombre y contraseña, el profesor podrá
+> modificar todo menos usuario.»
+> «Otra cosa, el admin podrá cambiar la contraseña del estudiante o profesor en caso de estos la olviden
+> (cuando estos logren iniciar sesion, podrán cambiarla a su antojo), creo que sería buena idea que el
+> profesor tambíen pueda consultar la lista de todos los estudiantes, buscar por usuario y en caso de que un
+> estudiante requiera cambiar su contraseña, el profesor pueda ayudarlo (si es muy temprano para
+> implementarlo aún, tenlo presente).»
+
+Interpretación aplicada: «el profesor podrá modificar todo menos usuario» = **su propio perfil**, no los
+perfiles de los alumnos. Si el humano quería lo segundo, es una unidad aparte porque el docente editando
+identidades de alumnos rompe la trazabilidad de los intentos.
+
+**L8.** Aclaración del humano sobre la contraseña de emergencia (verbatim):
+> «El docente no inicirá como el estudiante, solo buscará al estudiante que requiera su ayuda en una lista,
+> podrá darle a un botón que diga establecer contraseña de emergencia. Esto solo hará un post pero no habrá
+> inicio de sesión; entonces el estudiante podrá iniciar sesión y cambiar su contraseña como le parezca. Lo
+> ideal es que el admin no tenga que solucionar el problema de cada estudiante»
+
+Consecuencia: T9 deja de estar diferida. Se implementa el POST de emergencia sin sesión, con la marca
+`credencial_emergencia` y el aviso al entrar. El riesgo residual (el docente que fijó la clave la conoce) se
+mitiga con auditoría y marca, no se elimina.

@@ -1091,19 +1091,30 @@ fn respuesta_sin_persistir(resultado: ResultadoQuiz, motivo: &str) -> RespuestaI
     }
 }
 
-/// Recompone el resultado de un intento ya guardado a partir de lo guardado.
+/// Resultado de un intento ya guardado, reconstruido desde la fila.
 ///
-/// En un reenvío devuelve el resultado **del intento original** (mismas
-/// respuestas, mismo quiz), no la calificación del cuerpo repetido. Si lo
-/// guardado no se puede leer, se cae al resultado ya calculado.
+/// El puntaje sale de la fila guardada, que es inmutable: si el docente editó el
+/// cuestionario entre el envío original y un reenvío, el alumno sigue viendo el
+/// porcentaje y el número de correctas que quedaron registrados, no una
+/// recalificación contra el cuestionario actual (R1-001).
+///
+/// `detalle` (los colores por pregunta) se recalcula como mejor esfuerzo, porque
+/// la tabla no guarda el detalle por pregunta. Si el cuestionario cambió, el
+/// color puede no coincidir con el puntaje; el puntaje es el dato confiable.
 fn resultado_del_intento(
     quiz: &Quiz,
     guardado: &db::IntentoGuardado,
     calculado: ResultadoQuiz,
 ) -> ResultadoQuiz {
-    match serde_json::from_str::<Vec<serde_json::Value>>(&guardado.respuestas) {
-        Ok(respuestas) => quiz.calificar(&EntregaQuiz { respuestas }),
-        Err(_) => calculado,
+    let detalle = match serde_json::from_str::<Vec<serde_json::Value>>(&guardado.respuestas) {
+        Ok(respuestas) => quiz.calificar(&EntregaQuiz { respuestas }).detalle,
+        Err(_) => calculado.detalle,
+    };
+    ResultadoQuiz {
+        correctas: guardado.correctas.max(0) as usize,
+        total: guardado.total.max(0) as usize,
+        porcentaje: guardado.porcentaje.round().clamp(0.0, 100.0) as u32,
+        detalle,
     }
 }
 
@@ -1125,12 +1136,24 @@ async fn quiz_estudiante_responder(
 
     // El admin del dispositivo no vive en `usuarios`: califica (prueba de humo)
     // pero no se le atribuye un intento a nadie.
-    let Some(usuario_id) = state.db.id_usuario(&user.usuario).map_err(map_db_error)? else {
+    let Some((usuario_id, rol)) = state.db.id_y_rol_usuario(&user.usuario).map_err(map_db_error)?
+    else {
         return Ok(Json(respuesta_sin_persistir(
             resultado,
             SIN_CUENTA_DE_ALUMNO,
         )));
     };
+
+    // S13: un intento persistido es evidencia de que **ese estudiante** lo hizo.
+    // Una cuenta docente o admin no produce intentos propios (R3-001).
+    if rol != "estudiante" {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ApiError {
+                error: "Solo los estudiantes pueden responder actividades".into(),
+            }),
+        ));
+    }
 
     // `intentos.total` exige `> 0`: un cuestionario sin preguntas se califica
     // pero no produce un intento guardable.

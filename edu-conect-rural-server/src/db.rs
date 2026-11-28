@@ -29,6 +29,12 @@ pub struct IntentoGuardado {
     pub id: i64,
     pub numero: i64,
     pub respuestas: String,
+    /// Puntaje con el que quedó registrado el intento. Es la verdad: la fila es
+    /// inmutable, así que un reenvío devuelve estos números y no una
+    /// recalificación contra el cuestionario actual (R1-001).
+    pub porcentaje: f64,
+    pub correctas: i64,
+    pub total: i64,
     /// `true` cuando la fila ya existía y no se insertó nada (reenvío).
     pub reenviado: bool,
 }
@@ -685,13 +691,19 @@ impl Database {
     /// El admin del dispositivo vive en `admin_usuarios` y no tiene fila aquí:
     /// devuelve `None` para que `creado_por` quede NULL en vez de inventar un id.
     pub fn id_usuario(&self, usuario: &str) -> Result<Option<i64>, DbError> {
+        Ok(self.id_y_rol_usuario(usuario)?.map(|(id, _)| id))
+    }
+
+    /// Id y rol de una cuenta. El rol decide si la cuenta puede escribir un
+    /// intento: solo un estudiante produce un intento propio (S13, R3-001).
+    pub fn id_y_rol_usuario(&self, usuario: &str) -> Result<Option<(i64, String)>, DbError> {
         let conn = self.conn()?;
         match conn.query_row(
-            "SELECT id FROM usuarios WHERE usuario = ?1",
+            "SELECT id, rol FROM usuarios WHERE usuario = ?1",
             params![usuario.trim().to_lowercase()],
-            |row| row.get::<_, i64>(0),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         ) {
-            Ok(id) => Ok(Some(id)),
+            Ok(valor) => Ok(Some(valor)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(DbError::Sqlite(e)),
         }
@@ -702,23 +714,29 @@ impl Database {
     /// Busca el intento de una `clave_idempotencia` y a quién pertenece.
     ///
     /// La tabla tiene `UNIQUE (clave_idempotencia)` global (006_usuarios.sql),
-    /// así que el dueño se devuelve aparte para distinguir un reenvío legítimo
-    /// de dos alumnos usando la misma clave.
+    /// así que se devuelve también el `quiz_id` guardado: reutilizar la misma
+    /// clave en otra actividad no es un reenvío y no puede pasar por tal
+    /// (R3-002).
     fn intento_por_clave(
         &self,
         clave: &str,
-    ) -> Result<Option<(i64, IntentoGuardado)>, DbError> {
+    ) -> Result<Option<(i64, i64, IntentoGuardado)>, DbError> {
         let conn = self.conn()?;
         let fila = conn.query_row(
-            "SELECT usuario_id, id, numero, respuestas FROM intentos WHERE clave_idempotencia = ?1",
+            "SELECT usuario_id, quiz_id, id, numero, respuestas, porcentaje, correctas, total \
+             FROM intentos WHERE clave_idempotencia = ?1",
             params![clave],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
                     IntentoGuardado {
-                        id: row.get(1)?,
-                        numero: row.get(2)?,
-                        respuestas: row.get(3)?,
+                        id: row.get(2)?,
+                        numero: row.get(3)?,
+                        respuestas: row.get(4)?,
+                        porcentaje: row.get(5)?,
+                        correctas: row.get(6)?,
+                        total: row.get(7)?,
                         reenviado: true,
                     },
                 ))
@@ -764,7 +782,7 @@ impl Database {
         };
 
         if let Some(clave) = &clave {
-            if let Some(guardado) = self.intento_ya_guardado(clave, usuario_id)? {
+            if let Some(guardado) = self.intento_ya_guardado(clave, usuario_id, quiz_id)? {
                 return Ok(guardado);
             }
         }
@@ -810,6 +828,9 @@ impl Database {
                         id,
                         numero,
                         respuestas: respuestas_json.to_string(),
+                        porcentaje,
+                        correctas,
+                        total,
                         reenviado: false,
                     });
                 }
@@ -818,7 +839,9 @@ impl Database {
                     drop(tx);
                     // La clave la ganó otro envío concurrente: mismo intento.
                     if let Some(clave) = &clave {
-                        if let Some(guardado) = self.intento_ya_guardado(clave, usuario_id)? {
+                        if let Some(guardado) =
+                            self.intento_ya_guardado(clave, usuario_id, quiz_id)?
+                        {
                             return Ok(guardado);
                         }
                     }
@@ -841,14 +864,22 @@ impl Database {
         ))
     }
 
-    /// Intento ya guardado con esa clave, si la clave es de este mismo alumno.
+    /// Intento ya guardado con esa clave, si la clave es de este alumno **y de
+    /// esta misma actividad**.
     fn intento_ya_guardado(
         &self,
         clave: &str,
         usuario_id: i64,
+        quiz_id: i64,
     ) -> Result<Option<IntentoGuardado>, DbError> {
         match self.intento_por_clave(clave)? {
-            Some((dueno, guardado)) if dueno == usuario_id => Ok(Some(guardado)),
+            Some((dueno, quiz_guardado, guardado)) if dueno == usuario_id && quiz_guardado == quiz_id => {
+                Ok(Some(guardado))
+            }
+            // Misma clave, mismo alumno, otra actividad: no es un reenvío.
+            Some((dueno, _, _)) if dueno == usuario_id => Err(DbError::Validacion(
+                "Esa clave de idempotencia ya se usó en otra actividad".into(),
+            )),
             Some(_) => Err(DbError::Validacion(
                 "Esa clave de idempotencia ya pertenece a otro intento".into(),
             )),

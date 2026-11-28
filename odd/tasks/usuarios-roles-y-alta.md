@@ -230,3 +230,20 @@ declarada en el cuerpo del commit: el login del alumno no tiene test automatizad
 `submit` heredado de `dashboard.js` sobre `#student-profile-form` (dos scripts sobre el mismo formulario), un
 token de docente también persiste intentos, los quizzes legados con `propietario='admin'` no muestran
 participantes a ningún docente, y el reintento ante la carrera por `numero` no tiene test de concurrencia.
+
+**L12.** RDD desactivado **en este clon** por decisión del humano (`gentle-ai review mode disable --scope clone`;
+el switch global sigue en `on`), después de cuatro rechazos del plan de corrección repartidos en tres lineages.
+Estado de la revisión nativa al apagarla:
+
+- **Con aprobación nativa:** `review-19a5d368bd3ffd6b`, aprobada y reconocida (autoridad quemada). Cubre el tramo
+  de código `f23e8f8..HEAD` hasta el árbol `c6a09087`: identidad, alta, login, intentos, nómina y las
+  correcciones de los cinco primeros hallazgos CRITICAL.
+- **Sin aprobación nativa:** T15 (`b00e275`, límites de tamaño y cantidad de la entrega), T16 (`b00e275`, rol
+  releído de la base en `participantes`) y la corrección del login (`ec2e142`, contraseña en pantalla tras un
+  intento fallido). Las tres están aplicadas, verificadas con tests y commiteadas; su revisión no pudo cerrarse.
+- **Lineages trabados en `correction_required`:** `review-48141399f4dcd072`, `review-5f654f915ff125e7` y
+  `review-ade58b78abb6fb4d`. El camino `correction-plan` rechaza como stale el binding que el propio proveedor
+  acaba de emitir; se probaron las dos formas de binding, con árbol limpio y corrección ya commiteada.
+
+Balance: la revisión nativa encontró y ayudó a corregir **siete hallazgos CRITICAL**, ninguno era ruido. El cierre
+formal de estos tramos pasa a la revisión de los tres que exige `S3`.

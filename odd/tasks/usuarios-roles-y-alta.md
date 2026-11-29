@@ -247,3 +247,14 @@ Estado de la revisión nativa al apagarla:
 
 Balance: la revisión nativa encontró y ayudó a corregir **siete hallazgos CRITICAL**, ninguno era ruido. El cierre
 formal de estos tramos pasa a la revisión de los tres que exige `S3`.
+
+**L13.** Investigación de los 965 s que tardó `http_usuarios` en la verificación de T10/T11. **No reproduce.**
+Mismo código y misma máquina: 965 s en paralelo durante esa verificación, 85 s en secuencia y **37 s en paralelo
+con la máquina libre**. Fue carga del entorno (el worker cerrando su propia verificación), no una regresión del
+limitador ni del guard.
+
+Dos cosas quedan como deuda real, aunque no son la causa: cada test corre el catálogo completo de semillas
+porque `AppState::for_test` usa `Database::open` normal (≈10 s por test en secuencia), y `for_test` hace
+`std::env::set_var("ADMIN_INITIAL_PASSWORD", …)` desde todos los hilos de test a la vez, que es una mutación
+global del proceso. Nota: una medición intermedia «por test» de 0-1 s fue inválida (se usó `--exact` sin el
+prefijo del módulo y no corría ningún test); se descartó.

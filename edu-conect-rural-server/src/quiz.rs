@@ -35,6 +35,14 @@ pub struct QuizPayload {
     #[serde(default = "tema_default")]
     pub tema: String,
     pub preguntas: Vec<PreguntaQuiz>,
+    /// S17: cuántos intentos admite la actividad. `None` = los que el alumno
+    /// quiera; `Some(1)` = un solo intento.
+    #[serde(default)]
+    pub intentos_permitidos: Option<i64>,
+    /// S18: si al terminar se muestran las respuestas correctas. Apagado, el
+    /// alumno ve solo su puntaje (y el servidor no manda el detalle).
+    #[serde(default)]
+    pub mostrar_respuestas: bool,
 }
 fn tema_default() -> String {
     "General".into()
@@ -49,6 +57,10 @@ pub struct Quiz {
     pub propietario: String,
     pub creado_en: String,
     pub actualizado_en: String,
+    /// S17: `None` = intentos ilimitados.
+    pub intentos_permitidos: Option<i64>,
+    /// S18: si el alumno ve las respuestas correctas al terminar.
+    pub mostrar_respuestas: bool,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct QuizResumen {
@@ -206,6 +218,17 @@ pub fn validar(p: &QuizPayload) -> Result<(), DbError> {
             "La descripción no puede superar 500 caracteres".into(),
         ));
     }
+    // S17: `None` es «los intentos que el alumno quiera»; un número tiene que ser
+    // un techo real. 0 no es «uno ni ninguno»: es un cuestionario imposible.
+    if let Some(intentos) = p.intentos_permitidos {
+        if !(1..=100).contains(&intentos) {
+            return Err(DbError::Validacion(
+                "El campo 'intentos_permitidos' debe estar entre 1 y 100, \
+                 o vacío para intentos ilimitados"
+                    .into(),
+            ));
+        }
+    }
     for (i, q) in p.preguntas.iter().enumerate() {
         if !TIPOS.contains(&q.tipo.as_str()) {
             return Err(DbError::Validacion(format!(
@@ -356,6 +379,8 @@ fn map_quiz(r: &rusqlite::Row<'_>) -> rusqlite::Result<Quiz> {
         propietario: r.get(5)?,
         creado_en: r.get(6)?,
         actualizado_en: r.get(7)?,
+        intentos_permitidos: r.get(8)?,
+        mostrar_respuestas: r.get::<_, i64>(9)? != 0,
     })
 }
 impl Database {
@@ -386,7 +411,8 @@ impl Database {
     pub fn obtener_quiz_estudiante(&self, id: i64) -> Result<Quiz, DbError> {
         self.conn()?
             .query_row(
-                "SELECT id,titulo,descripcion,tema,preguntas,propietario,creado_en,actualizado_en \
+                "SELECT id,titulo,descripcion,tema,preguntas,propietario,creado_en,actualizado_en, \
+                 intentos_permitidos,mostrar_respuestas \
                  FROM quizzes WHERE id=?1 AND publicado=1",
                 [id],
                 map_quiz,
@@ -415,7 +441,7 @@ impl Database {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
     pub fn obtener_quiz(&self, id: i64, owner: &str) -> Result<Quiz, DbError> {
-        self.conn()?.query_row("SELECT id,titulo,descripcion,tema,preguntas,propietario,creado_en,actualizado_en FROM quizzes WHERE id=?1 AND propietario=?2",params![id,owner],map_quiz).optional()?.ok_or_else(||DbError::NoEncontrado("Cuestionario no encontrado".into()))
+        self.conn()?.query_row("SELECT id,titulo,descripcion,tema,preguntas,propietario,creado_en,actualizado_en,intentos_permitidos,mostrar_respuestas FROM quizzes WHERE id=?1 AND propietario=?2",params![id,owner],map_quiz).optional()?.ok_or_else(||DbError::NoEncontrado("Cuestionario no encontrado".into()))
     }
     pub fn publicar_quiz(&self, id: i64, owner: &str, publicado: bool) -> Result<(), DbError> {
         let valor = if publicado { 1 } else { 0 };
@@ -434,15 +460,17 @@ impl Database {
         validar(p)?;
         let raw =
             serde_json::to_string(&p.preguntas).map_err(|e| DbError::Validacion(e.to_string()))?;
+        let mostrar = if p.mostrar_respuestas { 1 } else { 0 };
         let c = self.conn()?;
-        c.execute("INSERT INTO quizzes(titulo,descripcion,tema,preguntas,propietario) VALUES(?1,?2,?3,?4,?5)",params![p.titulo.trim(),p.descripcion.trim(),p.tema.trim(),raw,owner])?;
+        c.execute("INSERT INTO quizzes(titulo,descripcion,tema,preguntas,propietario,intentos_permitidos,mostrar_respuestas) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![p.titulo.trim(),p.descripcion.trim(),p.tema.trim(),raw,owner,p.intentos_permitidos,mostrar])?;
         self.obtener_quiz(c.last_insert_rowid(), owner)
     }
     pub fn actualizar_quiz(&self, id: i64, owner: &str, p: &QuizPayload) -> Result<Quiz, DbError> {
         validar(p)?;
         let raw =
             serde_json::to_string(&p.preguntas).map_err(|e| DbError::Validacion(e.to_string()))?;
-        let n=self.conn()?.execute("UPDATE quizzes SET titulo=?1,descripcion=?2,tema=?3,preguntas=?4,actualizado_en=CURRENT_TIMESTAMP WHERE id=?5 AND propietario=?6",params![p.titulo.trim(),p.descripcion.trim(),p.tema.trim(),raw,id,owner])?;
+        let mostrar = if p.mostrar_respuestas { 1 } else { 0 };
+        let n=self.conn()?.execute("UPDATE quizzes SET titulo=?1,descripcion=?2,tema=?3,preguntas=?4,intentos_permitidos=?7,mostrar_respuestas=?8,actualizado_en=CURRENT_TIMESTAMP WHERE id=?5 AND propietario=?6",params![p.titulo.trim(),p.descripcion.trim(),p.tema.trim(),raw,id,owner,p.intentos_permitidos,mostrar])?;
         if n == 0 {
             return Err(DbError::NoEncontrado("Cuestionario no encontrado".into()));
         }
@@ -468,6 +496,8 @@ impl Database {
                 descripcion: q.descripcion,
                 tema: q.tema,
                 preguntas: q.preguntas,
+                intentos_permitidos: q.intentos_permitidos,
+                mostrar_respuestas: q.mostrar_respuestas,
             },
         )
     }
@@ -510,7 +540,9 @@ mod tests {
                 titulo: "Quiz".into(),
                 descripcion: "".into(),
                 tema: "General".into(),
-                preguntas: vec![q(t)]
+                preguntas: vec![q(t)],
+                intentos_permitidos: None,
+                mostrar_respuestas: false
             })
             .is_ok())
         }
@@ -521,7 +553,9 @@ mod tests {
             titulo: "Quiz".into(),
             descripcion: "".into(),
             tema: "General".into(),
-            preguntas: vec![q("hack")]
+            preguntas: vec![q("hack")],
+            intentos_permitidos: None,
+            mostrar_respuestas: false
         })
         .is_err())
     }
@@ -532,6 +566,29 @@ mod tests {
             descripcion: "".into(),
             tema: "General".into(),
             preguntas: vec![q],
+            intentos_permitidos: None,
+            mostrar_respuestas: false,
+        }
+    }
+
+    #[test]
+    fn intentos_permitidos_acepta_de_uno_a_cien_y_rechaza_el_resto() {
+        // S17: el techo es `None` (los que el alumno quiera) o un entero entre 1
+        // y 100. 0, negativo o mas de 100 no significan nada y son rechazo.
+        let mut p = payload(q("choice"));
+        for valido in [None, Some(1), Some(100)] {
+            p.intentos_permitidos = valido;
+            assert!(validar(&p).is_ok(), "{valido:?} deberia aceptarse");
+        }
+        for invalido in [Some(0), Some(-1), Some(101)] {
+            p.intentos_permitidos = invalido;
+            let err = validar(&p)
+                .expect_err(&format!("{invalido:?} deberia rechazarse"));
+            let mensaje = err.to_string();
+            assert!(
+                mensaje.contains("intentos"),
+                "el mensaje es en espanol y habla de intentos: {mensaje}"
+            );
         }
     }
 
@@ -598,6 +655,8 @@ mod tests {
             propietario: "admin".into(),
             creado_en: "".into(),
             actualizado_en: "".into(),
+            intentos_permitidos: None,
+            mostrar_respuestas: false,
         };
         let json = serde_json::to_value(quiz.para_estudiante()).unwrap();
         let pregunta = &json["preguntas"][0];
@@ -619,6 +678,8 @@ mod tests {
             propietario: "admin".into(),
             creado_en: "".into(),
             actualizado_en: "".into(),
+            intentos_permitidos: None,
+            mostrar_respuestas: true,
         };
         let entrega = EntregaQuiz {
             respuestas: vec![

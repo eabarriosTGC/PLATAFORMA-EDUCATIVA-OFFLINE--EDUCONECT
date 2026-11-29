@@ -1173,6 +1173,19 @@ fn resultado_del_intento(
     }
 }
 
+fn resultado_segun_visibilidad(quiz: &Quiz, resultado: ResultadoQuiz) -> ResultadoQuiz {
+    // S18: si el docente no habilitó «mostrar respuestas correctas», el servidor
+    // no manda `detalle`. Ocultarlo en el navegador no sirve: el arreglo viaja
+    // en el cuerpo y se lee desde la consola. El puntaje sí se manda siempre.
+    if quiz.mostrar_respuestas {
+        return resultado;
+    }
+    ResultadoQuiz {
+        detalle: Vec::new(),
+        ..resultado
+    }
+}
+
 async fn quiz_estudiante_responder(
     user: models::AuthUser,
     State(state): State<AppState>,
@@ -1190,11 +1203,12 @@ async fn quiz_estudiante_responder(
     let resultado = quiz.calificar(&respuestas);
 
     // El admin del dispositivo no vive en `usuarios`: califica (prueba de humo)
-    // pero no se le atribuye un intento a nadie.
+    // pero no se le atribuye un intento a nadie. Por eso tampoco le aplica el
+    // techo de intentos: no persiste, no gasta nada.
     let Some((usuario_id, rol)) = state.db.id_y_rol_usuario(&user.usuario).map_err(map_db_error)?
     else {
         return Ok(Json(respuesta_sin_persistir(
-            resultado,
+            resultado_segun_visibilidad(&quiz, resultado),
             SIN_CUENTA_DE_ALUMNO,
         )));
     };
@@ -1214,9 +1228,43 @@ async fn quiz_estudiante_responder(
     // pero no produce un intento guardable.
     if resultado.total == 0 {
         return Ok(Json(respuesta_sin_persistir(
-            resultado,
+            resultado_segun_visibilidad(&quiz, resultado),
             "El cuestionario no tiene preguntas: no hay intento que guardar",
         )));
+    }
+
+    // S17: el docente fija cuántos intentos admite esta actividad. Se cuenta por
+    // filas guardadas, no por envíos, así que:
+    // - reenviar la misma `clave_idempotencia` devuelve el intento que ya existe
+    //   y nunca choca con el techo;
+    // - un envío que no llegó al servidor no gastó nada.
+    if let Some(limite) = quiz.intentos_permitidos {
+        let clave = entrega
+            .clave_idempotencia
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+        let reenvio = match clave {
+            Some(clave) => state
+                .db
+                .es_reenvio_de_intento(clave, usuario_id, id)
+                .map_err(map_db_error)?,
+            None => false,
+        };
+        if !reenvio
+            && state
+                .db
+                .contar_intentos(id, usuario_id)
+                .map_err(map_db_error)?
+                >= limite
+        {
+            let mensaje = if limite == 1 {
+                "Ya usaste tu único intento en esta actividad".to_string()
+            } else {
+                format!("Ya usaste los {limite} intentos de esta actividad")
+            };
+            return Err(error_response(StatusCode::CONFLICT, mensaje));
+        }
     }
 
     // S15 (R1-001): el techo se comprueba antes de tocar la tabla. La entrega
@@ -1268,7 +1316,7 @@ async fn quiz_estudiante_responder(
     };
 
     Ok(Json(RespuestaIntentoQuiz {
-        resultado,
+        resultado: resultado_segun_visibilidad(&quiz, resultado),
         intento_id: Some(guardado.id),
         numero: Some(guardado.numero),
         persistido: true,
@@ -3525,11 +3573,27 @@ mod http_intentos {
     }
 
     /// Cuestionario de una pregunta cuya respuesta correcta es la opcion 1.
+    ///
+    /// `mostrar_respuestas: true` conserva las aserciones sobre `detalle` que ya
+    /// existian antes de S18: con el interruptor apagado el servidor manda la
+    /// lista vacia, y ese es el caso que prueban los tests de S18 aparte.
     fn cuerpo_quiz(titulo: &str) -> serde_json::Value {
+        cuerpo_quiz_decisiones(titulo, None, true)
+    }
+
+    /// El mismo cuestionario con las dos decisiones del docente (S17, S18).
+    /// `intentos: None` es «los que quiera»; `Some(1)`, «un solo intento».
+    fn cuerpo_quiz_decisiones(
+        titulo: &str,
+        intentos: Option<i64>,
+        mostrar_respuestas: bool,
+    ) -> serde_json::Value {
         serde_json::json!({
             "titulo": titulo,
             "descripcion": "Practica de sumas",
             "tema": "Matematicas",
+            "intentos_permitidos": intentos,
+            "mostrar_respuestas": mostrar_respuestas,
             "preguntas": [{
                 "type": "choice",
                 "text": "2 + 2",
@@ -3542,12 +3606,17 @@ mod http_intentos {
 
     /// Crea y publica un cuestionario; devuelve su id.
     async fn quiz_publicado(router: &Router, token: &str, titulo: &str) -> i64 {
+        crear_y_publicar(router, token, cuerpo_quiz(titulo)).await
+    }
+
+    /// Crea un cuestionario ya armado, lo publica y devuelve su id.
+    async fn crear_y_publicar(router: &Router, token: &str, cuerpo: serde_json::Value) -> i64 {
         let (estado, cuerpo) = pedir(
             router,
             "POST",
             "/api/profesor/quizzes",
             Some(token),
-            Some(cuerpo_quiz(titulo)),
+            Some(cuerpo),
         )
         .await;
         assert_eq!(estado, StatusCode::CREATED, "crear quiz: {cuerpo}");
@@ -3722,6 +3791,333 @@ mod http_intentos {
             assert_eq!(repetido["detalle"], guardado["detalle"]);
         }
         assert_eq!(filas_intentos(&db), 1, "la clave evita el intento duplicado");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn un_solo_intento_rechaza_el_segundo_envio_y_el_reenvio_sigue_funcionando() {
+        // S17: el docente puede dejar la actividad en «un solo intento». Se
+        // cuenta por filas guardadas, asi que el segundo envio con clave nueva
+        // es 409 y no deja fila, mientras el reenvio de la primera clave sigue
+        // devolviendo su intento y no gasta uno nuevo.
+        let (state, dir) = AppState::for_test("int-unico");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+        let id = crear_y_publicar(
+            &router,
+            &admin,
+            cuerpo_quiz_decisiones("Sumas de un intento", Some(1), true),
+        )
+        .await;
+        let token = alta_estudiante(&router, "ana", "Ana Perez", "5°").await;
+        let ruta = format!("/api/quizzes/{id}/responder");
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &ruta,
+            Some(&token),
+            Some(entrega(Some("clave-1"))),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "el primer intento se guarda: {cuerpo}");
+        let primero = como_json(&cuerpo);
+        assert_eq!(primero["persistido"], true);
+        assert_eq!(primero["numero"], 1);
+        assert_eq!(intentos_del_estudiante(&db, "ana"), 1);
+
+        // Clave nueva: es un intento distinto, y ya no le queda ninguno.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &ruta,
+            Some(&token),
+            Some(entrega(Some("clave-2"))),
+        )
+        .await;
+        assert_eq!(
+            estado,
+            StatusCode::CONFLICT,
+            "el segundo intento se rechaza: {cuerpo}"
+        );
+        let rechazo = como_json(&cuerpo);
+        let mensaje = rechazo["error"].as_str().unwrap_or("");
+        assert!(
+            mensaje.contains("intento"),
+            "el rechazo explica el motivo en espanol: {cuerpo}"
+        );
+        assert_eq!(
+            intentos_del_estudiante(&db, "ana"),
+            1,
+            "el rechazo no deja un intento nuevo"
+        );
+        assert_eq!(filas_intentos(&db), 1, "la tabla entera queda igual");
+
+        // La misma clave de la primera vez: es el mismo intento, no un 409.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &ruta,
+            Some(&token),
+            Some(entrega(Some("clave-1"))),
+        )
+        .await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "el reenvio no puede chocar con el techo: {cuerpo}"
+        );
+        let repetido = como_json(&cuerpo);
+        assert_eq!(repetido["intento_id"], primero["intento_id"]);
+        assert_eq!(repetido["numero"], 1);
+        assert_eq!(filas_intentos(&db), 1, "el reenvio no duplica");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn intentos_ilimitados_guardan_varios_con_numero_correlativo() {
+        // S17: «los que quiera» se guarda como NULL en la columna. Varios
+        // envios del mismo alumno persisten y el numero correlaciona.
+        let (state, dir) = AppState::for_test("int-ilimitado");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+        let id = crear_y_publicar(
+            &router,
+            &admin,
+            cuerpo_quiz_decisiones("Sumas ilimitadas", None, true),
+        )
+        .await;
+        let token = alta_estudiante(&router, "beto", "Beto Ipuana", "3°").await;
+        let ruta = format!("/api/quizzes/{id}/responder");
+
+        for (posicion, clave) in ["ilim-1", "ilim-2", "ilim-3"].into_iter().enumerate() {
+            let (estado, cuerpo) = pedir(
+                &router,
+                "POST",
+                &ruta,
+                Some(&token),
+                Some(entrega(Some(clave))),
+            )
+            .await;
+            assert_eq!(estado, StatusCode::OK, "envio {clave}: {cuerpo}");
+            let intento = como_json(&cuerpo);
+            assert_eq!(intento["persistido"], true);
+            assert_eq!(
+                intento["numero"],
+                serde_json::json!(posicion + 1),
+                "el numero correlaciona por (quiz, alumno): {cuerpo}"
+            );
+        }
+        assert_eq!(
+            intentos_del_estudiante(&db, "beto"),
+            3,
+            "sin techo, los tres envios se guardan"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sin_mostrar_respuestas_el_servidor_no_manda_el_detalle() {
+        // S18: con el interruptor apagado el detalle viaja vacio -en el envio y
+        // en el reenvio- pero el puntaje sigue siendo el real. Ocultarlo solo en
+        // el navegador dejaria el arreglo legible desde la consola.
+        let (state, dir) = AppState::for_test("int-sin-detalle");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let oculto = crear_y_publicar(
+            &router,
+            &admin,
+            cuerpo_quiz_decisiones("Sumas sin respuestas", None, false),
+        )
+        .await;
+        let token = alta_estudiante(&router, "carla", "Carla Uriana", "4°").await;
+        let ruta = format!("/api/quizzes/{oculto}/responder");
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &ruta,
+            Some(&token),
+            Some(entrega(Some("oculto-1"))),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "el envio normal sigue guardando: {cuerpo}");
+        let guardado = como_json(&cuerpo);
+        assert_eq!(guardado["detalle"], serde_json::json!([]), "detalle vacio: {cuerpo}");
+        assert_eq!(guardado["porcentaje"], 100, "el puntaje no se toca: {cuerpo}");
+        assert_eq!(guardado["correctas"], 1, "las correctas no se tocan: {cuerpo}");
+        assert_eq!(guardado["total"], 1);
+        assert_eq!(guardado["persistido"], true);
+
+        // Tambien en la ruta idempotente, que recalcula el detalle.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &ruta,
+            Some(&token),
+            Some(entrega(Some("oculto-1"))),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "el reenvio responde igual: {cuerpo}");
+        let repetido = como_json(&cuerpo);
+        assert_eq!(repetido["detalle"], serde_json::json!([]), "detalle vacio: {cuerpo}");
+        assert_eq!(repetido["numero"], 1);
+        assert_eq!(repetido["porcentaje"], 100);
+        assert_eq!(filas_intentos(&db), 1, "el reenvio no duplica");
+
+        // Encendido: un booleano por pregunta, como siempre.
+        let mut visible = cuerpo_quiz_decisiones("Sumas con respuestas", None, true);
+        visible["preguntas"]
+            .as_array_mut()
+            .expect("preguntas")
+            .push(serde_json::json!({
+                "type": "truefalse",
+                "text": "El sol es una estrella",
+                "options": ["Verdadero", "Falso"],
+                "answer": 0,
+                "time": 20
+            }));
+        let visible = crear_y_publicar(&router, &admin, visible).await;
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &format!("/api/quizzes/{visible}/responder"),
+            Some(&token),
+            Some(serde_json::json!({ "respuestas": [1, 0], "clave_idempotencia": "visible-1" })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "envio con detalle: {cuerpo}");
+        let con_detalle = como_json(&cuerpo);
+        let detalle = con_detalle["detalle"]
+            .as_array()
+            .unwrap_or_else(|| panic!("detalle debe ser lista: {cuerpo}"));
+        assert_eq!(
+            detalle.len(),
+            2,
+            "un booleano por pregunta: {cuerpo}"
+        );
+        assert_eq!(con_detalle["detalle"], serde_json::json!([true, true]));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn crear_y_actualizar_quiz_persiste_las_decisiones_del_docente() {
+        // S17/S18: el modo de intentos y el interruptor de respuestas viajan en
+        // el payload y se leen igual al volver a abrir el cuestionario. Un valor
+        // fuera de rango se rechaza sin reescribir lo guardado.
+        let (state, dir) = AppState::for_test("int-config-quiz");
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/api/profesor/quizzes",
+            Some(&admin),
+            Some(cuerpo_quiz_decisiones("Sumas configuradas", Some(1), false)),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "crear: {cuerpo}");
+        let creado = como_json(&cuerpo);
+        assert_eq!(creado["intentos_permitidos"], 1, "crear: {cuerpo}");
+        assert_eq!(creado["mostrar_respuestas"], false, "crear: {cuerpo}");
+        let id = creado["id"].as_i64().expect("id del quiz");
+        let ruta = format!("/api/profesor/quizzes/{id}");
+
+        let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(&admin), None).await;
+        assert_eq!(estado, StatusCode::OK, "leer: {cuerpo}");
+        let leido = como_json(&cuerpo);
+        assert_eq!(leido["intentos_permitidos"], 1, "leer: {cuerpo}");
+        assert_eq!(leido["mostrar_respuestas"], false, "leer: {cuerpo}");
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "PUT",
+            &ruta,
+            Some(&admin),
+            Some(cuerpo_quiz_decisiones("Sumas configuradas", None, true)),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "actualizar: {cuerpo}");
+        let actualizado = como_json(&cuerpo);
+        assert!(
+            actualizado["intentos_permitidos"].is_null(),
+            "ilimitado se lee como null: {cuerpo}"
+        );
+        assert_eq!(actualizado["mostrar_respuestas"], true, "{cuerpo}");
+
+        let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(&admin), None).await;
+        assert_eq!(estado, StatusCode::OK, "releer: {cuerpo}");
+        let leido = como_json(&cuerpo);
+        assert!(
+            leido["intentos_permitidos"].is_null(),
+            "el cambio se persiste: {cuerpo}"
+        );
+        assert_eq!(leido["mostrar_respuestas"], true, "{cuerpo}");
+
+        // 0, -1 y 101 no son conteos validos: 422 y nada se reescribe.
+        for invalido in [0_i64, -1, 101] {
+            let (estado, cuerpo) = pedir(
+                &router,
+                "PUT",
+                &ruta,
+                Some(&admin),
+                Some(cuerpo_quiz_decisiones(
+                    "Sumas configuradas",
+                    Some(invalido),
+                    false,
+                )),
+            )
+            .await;
+            assert_eq!(
+                estado,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{invalido} intentos deben rechazarse: {cuerpo}"
+            );
+            let mensaje = como_json(&cuerpo)["error"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            assert!(
+                mensaje.contains("intentos"),
+                "el mensaje habla de intentos en espanol: {cuerpo}"
+            );
+
+            let (_, cuerpo) = pedir(&router, "GET", &ruta, Some(&admin), None).await;
+            let guardado = como_json(&cuerpo);
+            assert!(
+                guardado["intentos_permitidos"].is_null(),
+                "el rechazo no reescribe el modo guardado: {cuerpo}"
+            );
+            assert_eq!(
+                guardado["mostrar_respuestas"], true,
+                "el rechazo no reescribe el interruptor: {cuerpo}"
+            );
+        }
+
+        // Frontera aceptada: 100.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "PUT",
+            &ruta,
+            Some(&admin),
+            Some(cuerpo_quiz_decisiones("Sumas configuradas", Some(100), false)),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "100 intentos es valido: {cuerpo}");
+        let (_, cuerpo) = pedir(&router, "GET", &ruta, Some(&admin), None).await;
+        let leido = como_json(&cuerpo);
+        assert_eq!(leido["intentos_permitidos"], 100, "{cuerpo}");
+        assert_eq!(leido["mostrar_respuestas"], false, "{cuerpo}");
 
         let _ = std::fs::remove_dir_all(dir);
     }

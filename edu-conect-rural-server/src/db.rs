@@ -165,20 +165,42 @@ impl Database {
         Ok(())
     }
 
+    /// Esquema de cuestionarios, idempotente: el archivo se re-ejecuta en cada
+    /// arranque y las columnas posteriores se agregan solo si faltan.
+    ///
+    /// `intentos_permitidos` (S17): NULL = los que el alumno quiera; un entero
+    /// positivo = techo del docente (1 = un solo intento).
+    /// `mostrar_respuestas` (S18): si el alumno ve, al terminar, qué contestó
+    /// bien; apagado por omisión.
     fn ejecutar_migraciones_quizzes(conn: &mut Connection) -> Result<(), DbError> {
         let tx = conn.transaction()?;
         tx.execute_batch(include_str!("../migrations/005_quizzes.sql"))?;
-        let tiene_publicado = {
+        let columnas = {
             let mut stmt = tx.prepare("PRAGMA table_info(quizzes)")?;
-            let columnas = stmt
+            let nombres = stmt
                 .query_map([], |row| row.get::<_, String>(1))?
                 .collect::<Result<Vec<_>, _>>()?;
-            columnas.iter().any(|nombre| nombre == "publicado")
+            nombres
         };
-        if !tiene_publicado {
+        if !columnas.iter().any(|nombre| nombre == "publicado") {
             tx.execute_batch(
                 "ALTER TABLE quizzes ADD COLUMN publicado INTEGER NOT NULL DEFAULT 0 \
                  CHECK(publicado IN (0,1));",
+            )?;
+        }
+        if !columnas.iter().any(|nombre| nombre == "intentos_permitidos") {
+            tx.execute_batch(
+                "ALTER TABLE quizzes ADD COLUMN intentos_permitidos INTEGER \
+                 CHECK(intentos_permitidos IS NULL OR intentos_permitidos >= 1);",
+            )?;
+        }
+        if !columnas
+            .iter()
+            .any(|nombre| nombre == "mostrar_respuestas")
+        {
+            tx.execute_batch(
+                "ALTER TABLE quizzes ADD COLUMN mostrar_respuestas INTEGER NOT NULL DEFAULT 0 \
+                 CHECK(mostrar_respuestas IN (0,1));",
             )?;
         }
         tx.commit()?;
@@ -885,6 +907,38 @@ impl Database {
             )),
             None => Ok(None),
         }
+    }
+
+    /// Intentos guardados de este alumno en esta actividad (S17).
+    ///
+    /// Cuenta **filas**, no envíos: un reenvío con la misma
+    /// `clave_idempotencia` no inserta fila, y un envío que nunca llegó al
+    /// servidor no dejó ninguna, así que no gastó un intento.
+    pub fn contar_intentos(&self, quiz_id: i64, usuario_id: i64) -> Result<i64, DbError> {
+        let conn = self.conn()?;
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM intentos WHERE quiz_id = ?1 AND usuario_id = ?2",
+            params![quiz_id, usuario_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// `true` si esta clave ya tiene un intento guardado de este alumno **en
+    /// esta misma actividad**: reenviarla devuelve ese intento y no crea fila
+    /// (S13), así que tampoco consume un intento del techo (S17).
+    ///
+    /// Una clave de otro alumno u otra actividad no es un reenvío: se deja
+    /// pasar aquí para que `guardar_intento` devuelva su error específico.
+    pub fn es_reenvio_de_intento(
+        &self,
+        clave: &str,
+        usuario_id: i64,
+        quiz_id: i64,
+    ) -> Result<bool, DbError> {
+        Ok(match self.intento_por_clave(clave)? {
+            Some((dueno, quiz_guardado, _)) => dueno == usuario_id && quiz_guardado == quiz_id,
+            None => false,
+        })
     }
 
     /// Nómina de una actividad (S5): quién envió al menos un intento.
@@ -2251,6 +2305,76 @@ mod tests {
         assert!(matches!(err, DbError::Validacion(_)), "error: {err:?}");
         assert_eq!(filas_intentos(&db), 1);
         drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
+    fn test_migracion_de_quizzes_agrega_intentos_y_respuestas_a_una_base_vieja() {
+        // S17/S18: no hay ledger de migraciones, cada arranque re-ejecuta los
+        // scripts. Una base creada antes de esta tarea (esquema de 005) gana las
+        // dos columnas sin perder sus filas, y el segundo arranque no rompe por
+        // intentar agregarlas otra vez.
+        let path = temp_db("quiz-columnas-viejas");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE quizzes ( \
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                     titulo TEXT NOT NULL, \
+                     descripcion TEXT NOT NULL DEFAULT '', \
+                     tema TEXT NOT NULL DEFAULT 'General', \
+                     preguntas TEXT NOT NULL, \
+                     propietario TEXT NOT NULL, \
+                     creado_en TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+                     actualizado_en TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+                     publicado INTEGER NOT NULL DEFAULT 1); \
+                 INSERT INTO quizzes (titulo, preguntas, propietario) \
+                 VALUES ('Viejo', '[]', 'profe');",
+            )
+            .unwrap();
+        }
+
+        for arranque in 0..2 {
+            let db = Database::open_internal(
+                &path,
+                secret_test(),
+                Some("clave-segura-de-prueba".into()),
+            )
+            .unwrap_or_else(|e| panic!("arranque {arranque} sobre la base vieja: {e}"));
+
+            let fila: (String, Option<i64>, i64) = {
+                let conn = db.conn().unwrap();
+                conn.query_row(
+                    "SELECT titulo, intentos_permitidos, mostrar_respuestas \
+                     FROM quizzes WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .expect("la fila vieja sigue ahí")
+            };
+            assert_eq!(fila.0, "Viejo");
+            assert_eq!(
+                fila.1, None,
+                "una base vieja queda en intentos ilimitados"
+            );
+            assert_eq!(
+                fila.2, 0,
+                "sin la columna, las respuestas quedan ocultas por omisión"
+            );
+
+            if arranque == 0 {
+                // El CHECK de la columna nueva no admite un 0.
+                let conn = db.conn().unwrap();
+                let err = conn
+                    .execute("UPDATE quizzes SET intentos_permitidos = 0 WHERE id = 1", [])
+                    .expect_err("0 intentos no es un techo válido");
+                assert!(
+                    err.to_string().to_lowercase().contains("check"),
+                    "el rechazo viene del CHECK: {err}"
+                );
+            }
+            drop(db);
+        }
         limpiar_db(&path);
     }
 

@@ -56,6 +56,24 @@
       pedirLogin('Entra con tu usuario y contraseña para guardar tu intento.');
     };
   }
+  /**
+   * S17: el docente dejó la actividad en un solo intento y ya se usó. No es una
+   * caída de red: se muestra el mensaje del servidor tal cual y se cierra el
+   * formulario sin ofrecer «Intentar de nuevo», porque volvería a fallar.
+   */
+  function avisarSinIntentos(mensaje) {
+    var form = document.getElementById('quiz-form');
+    if (!form) {
+      alert(mensaje);
+      return;
+    }
+    form.querySelectorAll('input,select,button').forEach(function (n) { n.disabled = true; });
+    form.insertAdjacentHTML('beforeend', '<div class="quiz-result"><strong>' +
+      texto(mensaje || 'Ya no te quedan intentos en esta actividad') + '</strong>' +
+      '<div class="quiz-actions" style="justify-content:center">' +
+      '<button class="quiz-secondary" id="quiz-finish" type="button">Volver al catálogo</button></div></div>');
+    document.getElementById('quiz-finish').onclick = mostrarCatalogo;
+  }
   function mostrarCatalogo() {
     player.hidden = true;
     catalogo.hidden = false;
@@ -145,7 +163,14 @@
       .then(function (resultado) {
         var estudiante = (typeof AppState !== 'undefined' && AppState.usuario) || 'Estudiante';
         localStorage.setItem('educonect_quiz_ultimo_' + quiz.id, JSON.stringify({ porcentaje: resultado.porcentaje, fecha: new Date().toISOString(), estudiante: estudiante }));
-        player.querySelectorAll('[data-question]').forEach(function (n, i) { n.classList.add(resultado.detalle[i] ? 'quiz-correct' : 'quiz-wrong'); });
+        // S18: si el docente no habilitó «mostrar respuestas correctas», el
+        // servidor manda `detalle` vacío. Entonces se muestra el puntaje y la
+        // línea de «N de M correctas», sin pintar ninguna pregunta.
+        var detalle = Array.isArray(resultado.detalle) ? resultado.detalle : [];
+        player.querySelectorAll('[data-question]').forEach(function (n, i) {
+          if (i >= detalle.length) return;
+          n.classList.add(detalle[i] ? 'quiz-correct' : 'quiz-wrong');
+        });
         var form = document.getElementById('quiz-form');
         form.querySelectorAll('input,select,button').forEach(function (n) { n.disabled = true; });
         form.insertAdjacentHTML('beforeend', '<div class="quiz-result"><div class="quiz-score">' + resultado.porcentaje + '%</div><strong>' + resultado.correctas + ' de ' + resultado.total + ' correctas</strong><div class="quiz-actions" style="justify-content:center"><button class="quiz-primary" id="quiz-retry" type="button">Intentar de nuevo</button><button class="quiz-secondary" id="quiz-finish" type="button">Volver al catálogo</button></div></div>');
@@ -158,6 +183,10 @@
         if (e && e.status === 401) {
           avisarSesion();
           pedirLogin('Tu sesión se cerró o no has entrado. Entra de nuevo para guardar tu intento.');
+          return;
+        }
+        if (e && e.status === 409) {
+          avisarSinIntentos(e.message);
           return;
         }
         alert((e && e.message) || 'No se pudo calificar la actividad');

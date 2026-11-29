@@ -286,3 +286,17 @@ porque `AppState::for_test` usa `Database::open` normal (≈10 s por test en sec
 `std::env::set_var("ADMIN_INITIAL_PASSWORD", …)` desde todos los hilos de test a la vez, que es una mutación
 global del proceso. Nota: una medición intermedia «por test» de 0-1 s fue inválida (se usó `--exact` sin el
 prefijo del módulo y no corría ningún test); se descartó.
+
+**L16.** T19 aplicado: el tope de intentos se evalúa **dentro** de la transacción `BEGIN IMMEDIATE` de
+`guardar_intento`, después de resolver el reenvío idempotente (el reenvío nunca es rechazado por el tope).
+`DbError::LimiteAlcanzado` mapea a 409 con el mismo mensaje; el chequeo previo del handler se eliminó para
+que haya una sola fuente de verdad. `es_reenvio_de_intento` y el `contar_intentos` público quedaron sin uso y
+se borraron. **La concurrencia real NO está probada**: la garantía se apoya en que SQLite admite un solo
+escritor `IMMEDIATE` a la vez, lo cual es un argumento de diseño, no una observación. Cambio de precedencia
+declarado: un envío que está a la vez pasado de tamaño y en el tope ahora recibe 400/413 y no 409.
+
+**L17.** `arranque_sin_config` es **frágil**: trece tests que levantan el servidor real, cada uno con su base y
+su espera de `/health`. En una corrida completa falló `app_root_no_depende_del_cwd` en el `expect` del spawn;
+en solitario pasa (12 s) y una re-corrida completa pasa 13/13 tanto con `--test-threads=1` como en paralelo.
+No es regresión de T19. Corolario honesto: la afirmación «214 tests, 0 fallos» de L15 era más fuerte de lo que
+los datos sostenían; lo correcto es «la suite pasa salvo un test que depende de no correr bajo carga».

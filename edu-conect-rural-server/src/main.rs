@@ -150,6 +150,9 @@ fn map_db_error(err: DbError) -> (StatusCode, Json<ApiError>) {
     match &err {
         DbError::NoEncontrado(msg) => error_response(StatusCode::NOT_FOUND, msg),
         DbError::Validacion(msg) => error_response(StatusCode::UNPROCESSABLE_ENTITY, msg),
+        // S17: el techo de intentos vive en la capa de datos, pero el contrato
+        // HTTP no cambia: el cliente sigue viendo 409 con el mismo mensaje.
+        DbError::LimiteAlcanzado(msg) => error_response(StatusCode::CONFLICT, msg),
         DbError::Sqlite(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Error de base de datos: {e}"),
@@ -1233,45 +1236,13 @@ async fn quiz_estudiante_responder(
         )));
     }
 
-    // S17: el docente fija cuántos intentos admite esta actividad. Se cuenta por
-    // filas guardadas, no por envíos, así que:
-    // - reenviar la misma `clave_idempotencia` devuelve el intento que ya existe
-    //   y nunca choca con el techo;
-    // - un envío que no llegó al servidor no gastó nada.
-    if let Some(limite) = quiz.intentos_permitidos {
-        let clave = entrega
-            .clave_idempotencia
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty());
-        let reenvio = match clave {
-            Some(clave) => state
-                .db
-                .es_reenvio_de_intento(clave, usuario_id, id)
-                .map_err(map_db_error)?,
-            None => false,
-        };
-        if !reenvio
-            && state
-                .db
-                .contar_intentos(id, usuario_id)
-                .map_err(map_db_error)?
-                >= limite
-        {
-            let mensaje = if limite == 1 {
-                "Ya usaste tu único intento en esta actividad".to_string()
-            } else {
-                format!("Ya usaste los {limite} intentos de esta actividad")
-            };
-            return Err(error_response(StatusCode::CONFLICT, mensaje));
-        }
-    }
+    // S17: el techo de intentos y el reenvío idempotente los decide
+    // `guardar_intento` dentro de su transacción `IMMEDIATE`, que es la única
+    // que serializa a los escritores. Comprobarlo aquí, antes de abrirla, dejaba
+    // pasar dos envíos simultáneos del mismo alumno y guardaba dos filas.
 
-    // S15 (R1-001): el techo se comprueba antes de tocar la tabla. La entrega
-    // ya se calificó arriba y el rechazo no reescribe el resultado.
-    //
-    // No se limita la cantidad de intentos por (quiz, alumno): cuántos envíos
-    // se permiten es una decisión de producto, no de esta tarea.
+    // S15 (R1-001): el techo de tamaño se comprueba antes de tocar la tabla. La
+    // entrega ya se calificó arriba y el rechazo no reescribe el resultado.
     if respuestas.respuestas.len() > MAX_RESPUESTAS {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -1306,6 +1277,8 @@ async fn quiz_estudiante_responder(
             f64::from(resultado.porcentaje),
             resultado.correctas as i64,
             resultado.total as i64,
+            // El docente decide el techo por quiz (S17): `None` = los que quiera.
+            quiz.intentos_permitidos,
         )
         .map_err(map_db_error)?;
 

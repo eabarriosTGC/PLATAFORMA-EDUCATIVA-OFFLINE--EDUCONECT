@@ -59,6 +59,12 @@ pub enum DbError {
     #[error("{0}")]
     Validacion(String),
 
+    /// El alumno ya agotó los intentos que el docente fijó para esta actividad
+    /// (S17). Lleva el mensaje en español que ve el cliente; la capa HTTP lo
+    /// traduce a 409.
+    #[error("{0}")]
+    LimiteAlcanzado(String),
+
     #[error("Error de base de datos: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
@@ -740,10 +746,9 @@ impl Database {
     /// clave en otra actividad no es un reenvío y no puede pasar por tal
     /// (R3-002).
     fn intento_por_clave(
-        &self,
+        conn: &Connection,
         clave: &str,
     ) -> Result<Option<(i64, i64, IntentoGuardado)>, DbError> {
-        let conn = self.conn()?;
         let fila = conn.query_row(
             "SELECT usuario_id, quiz_id, id, numero, respuestas, porcentaje, correctas, total \
              FROM intentos WHERE clave_idempotencia = ?1",
@@ -773,13 +778,21 @@ impl Database {
 
     /// Guarda un intento ya calificado (S13).
     ///
-    /// Reglas que impone:
+    /// Reglas que impone, todas **dentro de la misma transacción** `IMMEDIATE`:
+    /// - Primero el reenvío: misma `clave_idempotencia` + mismo alumno ⇒ se
+    ///   devuelve el intento ya guardado (`reenviado: true`), sin insertar, y el
+    ///   techo **nunca** lo rechaza (S13, S17).
+    /// - Después el techo (`limite`, S17): si el alumno ya tiene `n` filas en
+    ///   esta actividad se aborta con `DbError::LimiteAlcanzado`. La cuenta va
+    ///   dentro de la transacción a propósito: fuera de ella dos envíos
+    ///   simultáneos la pasan los dos y guardan dos filas.
     /// - `numero` correlaciona por `(quiz_id, usuario_id)`: `MAX(numero) + 1`.
-    /// - Misma `clave_idempotencia` + mismo alumno ⇒ se devuelve el intento ya
-    ///   guardado (`reenviado: true`), sin insertar ni fallar.
     /// - Sin clave del cliente se compone una estable y determinista
     ///   (`srv-{quiz}-{alumno}-{numero}`), nunca un valor aleatorio.
     /// - La carrera por el mismo `numero` se reintenta **una** vez.
+    ///
+    /// `limite`: `None` = los intentos que el alumno quiera; `Some(n)` = techo
+    /// de `n` filas guardadas, igual que `quizzes.intentos_permitidos`.
     ///
     /// Solo inserta: el trigger `intentos_inmutables` (BEFORE UPDATE) no puede
     /// dispararse desde aquí.
@@ -792,6 +805,7 @@ impl Database {
         porcentaje: f64,
         correctas: i64,
         total: i64,
+        limite: Option<i64>,
     ) -> Result<IntentoGuardado, DbError> {
         let clave = match clave_idempotencia.map(str::trim).filter(|c| !c.is_empty()) {
             Some(clave) if clave.chars().count() > 200 => {
@@ -803,12 +817,6 @@ impl Database {
             None => None,
         };
 
-        if let Some(clave) = &clave {
-            if let Some(guardado) = self.intento_ya_guardado(clave, usuario_id, quiz_id)? {
-                return Ok(guardado);
-            }
-        }
-
         let mut ultimo_error: Option<rusqlite::Error> = None;
         for intento in 0..=1 {
             let mut conn = self.conn()?;
@@ -816,6 +824,28 @@ impl Database {
             // dos envíos simultáneos pueden calcular el mismo `numero`. El
             // reintento de abajo cubre lo que quede.
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+            // (a) El reenvío va primero y gana siempre: la misma clave de este
+            // alumno en esta actividad es el mismo intento, y el techo no puede
+            // rechazarlo (S17: «un reenvío del mismo intento no consume uno
+            // nuevo»).
+            if let Some(clave) = &clave {
+                if let Some(guardado) = Self::intento_ya_guardado(&tx, clave, usuario_id, quiz_id)?
+                {
+                    return Ok(guardado);
+                }
+            }
+
+            // (b) El techo se cuenta aquí dentro, sobre las filas guardadas. Si
+            // viviera antes de `BEGIN IMMEDIATE` dos envíos simultáneos lo
+            // pasarían los dos y guardarían dos filas.
+            if let Some(limite) = limite {
+                let guardados = Self::contar_intentos_en(&tx, quiz_id, usuario_id)?;
+                if guardados >= limite {
+                    return Err(DbError::LimiteAlcanzado(mensaje_techo_alcanzado(limite)));
+                }
+            }
+
             let numero: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(numero), 0) + 1 FROM intentos \
                  WHERE quiz_id = ?1 AND usuario_id = ?2",
@@ -862,7 +892,7 @@ impl Database {
                     // La clave la ganó otro envío concurrente: mismo intento.
                     if let Some(clave) = &clave {
                         if let Some(guardado) =
-                            self.intento_ya_guardado(clave, usuario_id, quiz_id)?
+                            Self::intento_ya_guardado(&conn, clave, usuario_id, quiz_id)?
                         {
                             return Ok(guardado);
                         }
@@ -889,12 +919,12 @@ impl Database {
     /// Intento ya guardado con esa clave, si la clave es de este alumno **y de
     /// esta misma actividad**.
     fn intento_ya_guardado(
-        &self,
+        conn: &Connection,
         clave: &str,
         usuario_id: i64,
         quiz_id: i64,
     ) -> Result<Option<IntentoGuardado>, DbError> {
-        match self.intento_por_clave(clave)? {
+        match Self::intento_por_clave(conn, clave)? {
             Some((dueno, quiz_guardado, guardado)) if dueno == usuario_id && quiz_guardado == quiz_id => {
                 Ok(Some(guardado))
             }
@@ -909,36 +939,22 @@ impl Database {
         }
     }
 
-    /// Intentos guardados de este alumno en esta actividad (S17).
+    /// Intentos guardados de este alumno en esta actividad, leídos con la
+    /// conexión (o transacción) de quien llama (S17).
     ///
     /// Cuenta **filas**, no envíos: un reenvío con la misma
     /// `clave_idempotencia` no inserta fila, y un envío que nunca llegó al
     /// servidor no dejó ninguna, así que no gastó un intento.
-    pub fn contar_intentos(&self, quiz_id: i64, usuario_id: i64) -> Result<i64, DbError> {
-        let conn = self.conn()?;
+    fn contar_intentos_en(
+        conn: &Connection,
+        quiz_id: i64,
+        usuario_id: i64,
+    ) -> Result<i64, DbError> {
         Ok(conn.query_row(
             "SELECT COUNT(*) FROM intentos WHERE quiz_id = ?1 AND usuario_id = ?2",
             params![quiz_id, usuario_id],
             |row| row.get(0),
         )?)
-    }
-
-    /// `true` si esta clave ya tiene un intento guardado de este alumno **en
-    /// esta misma actividad**: reenviarla devuelve ese intento y no crea fila
-    /// (S13), así que tampoco consume un intento del techo (S17).
-    ///
-    /// Una clave de otro alumno u otra actividad no es un reenvío: se deja
-    /// pasar aquí para que `guardar_intento` devuelva su error específico.
-    pub fn es_reenvio_de_intento(
-        &self,
-        clave: &str,
-        usuario_id: i64,
-        quiz_id: i64,
-    ) -> Result<bool, DbError> {
-        Ok(match self.intento_por_clave(clave)? {
-            Some((dueno, quiz_guardado, _)) => dueno == usuario_id && quiz_guardado == quiz_id,
-            None => false,
-        })
     }
 
     /// Nómina de una actividad (S5): quién envió al menos un intento.
@@ -1515,6 +1531,17 @@ impl Database {
             "promedio_general": promedio_general, "cursos_activos": cursos_activos,
             "cursos_completados": cursos_completados, "por_curso": por_curso,
         }))
+    }
+}
+
+/// Mensaje en español del rechazo por techo de intentos (S17). Vive aquí,
+/// junto a la regla que lo produce, para que el cliente reciba exactamente el
+/// mismo texto que cuando la comprobación estaba en el handler.
+fn mensaje_techo_alcanzado(limite: i64) -> String {
+    if limite == 1 {
+        "Ya usaste tu único intento en esta actividad".to_string()
+    } else {
+        format!("Ya usaste los {limite} intentos de esta actividad")
     }
 }
 
@@ -2224,6 +2251,20 @@ mod tests {
             .unwrap()
     }
 
+    /// Filas guardadas de un alumno en una actividad, leídas por SQL directo:
+    /// el test comprueba el almacenamiento, no la API que ahora mismo lo mide.
+    fn intentos_guardados(db: &Database, quiz_id: i64, usuario_id: i64) -> i64 {
+        db.pool
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM intentos WHERE quiz_id = ?1 AND usuario_id = ?2",
+                params![quiz_id, usuario_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
     #[test]
     fn test_guardar_intento_numera_por_quiz_y_alumno() {
         // S13: `numero` correlaciona por (actividad, alumno), no globalmente.
@@ -2233,21 +2274,21 @@ mod tests {
         let beto = estudiante(&db, "beto", "Beto Ipuana", "3°");
 
         let primero = db
-            .guardar_intento(quiz_id, ana, None, "[1]", 100.0, 1, 1)
+            .guardar_intento(quiz_id, ana, None, "[1]", 100.0, 1, 1, None)
             .unwrap();
         assert_eq!(primero.numero, 1);
         assert!(!primero.reenviado, "un envío nuevo no es un reenvío");
         assert!(primero.id > 0);
 
         let segundo = db
-            .guardar_intento(quiz_id, ana, None, "[0]", 0.0, 0, 1)
+            .guardar_intento(quiz_id, ana, None, "[0]", 0.0, 0, 1, None)
             .unwrap();
         assert_eq!(segundo.numero, 2, "el segundo intento de Ana es el 2");
         assert_ne!(segundo.id, primero.id);
 
         // Otro alumno empieza su propia secuencia en 1.
         let de_beto = db
-            .guardar_intento(quiz_id, beto, None, "[1]", 100.0, 1, 1)
+            .guardar_intento(quiz_id, beto, None, "[1]", 100.0, 1, 1, None)
             .unwrap();
         assert_eq!(de_beto.numero, 1);
 
@@ -2280,13 +2321,13 @@ mod tests {
         let ana = estudiante(&db, "ana", "Ana Perez", "5°");
 
         let guardado = db
-            .guardar_intento(quiz_id, ana, Some("clave-a"), "[1]", 100.0, 1, 1)
+            .guardar_intento(quiz_id, ana, Some("clave-a"), "[1]", 100.0, 1, 1, None)
             .unwrap();
         assert_eq!(guardado.numero, 1);
         assert_eq!(guardado.respuestas, "[1]");
 
         let repetido = db
-            .guardar_intento(quiz_id, ana, Some("  clave-a  "), "[0]", 0.0, 0, 1)
+            .guardar_intento(quiz_id, ana, Some("  clave-a  "), "[0]", 0.0, 0, 1, None)
             .unwrap();
         assert!(repetido.reenviado, "el reenvío se anuncia");
         assert_eq!(repetido.id, guardado.id);
@@ -2300,10 +2341,83 @@ mod tests {
         // `UNIQUE (clave_idempotencia)` es global: otra persona no puede reusarla.
         let beto = estudiante(&db, "beto", "Beto Ipuana", "3°");
         let err = db
-            .guardar_intento(quiz_id, beto, Some("clave-a"), "[1]", 100.0, 1, 1)
+            .guardar_intento(quiz_id, beto, Some("clave-a"), "[1]", 100.0, 1, 1, None)
             .expect_err("la clave de otro alumno no se acepta");
         assert!(matches!(err, DbError::Validacion(_)), "error: {err:?}");
         assert_eq!(filas_intentos(&db), 1);
+        drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
+    fn test_guardar_intento_respeta_el_techo_dentro_de_la_transaccion() {
+        // S17: el techo de intentos se cuenta DENTRO de la transacción que ya
+        // serializa a los escritores (`BEGIN IMMEDIATE`) y que calcula `numero`.
+        // Fuera de ella la comprobación no vale: dos envíos simultáneos la pasan
+        // los dos y guardan dos filas.
+        let (db, path) = db_con_usuarios("int-techo");
+        let quiz_id = quiz_de_prueba(&db);
+        let ana = estudiante(&db, "ana", "Ana Perez", "5°");
+
+        // Con techo de uno el primer envío entra.
+        let primero = db
+            .guardar_intento(quiz_id, ana, Some("clave-1"), "[1]", 100.0, 1, 1, Some(1))
+            .unwrap();
+        assert_eq!(primero.numero, 1);
+        assert!(!primero.reenviado);
+
+        // El segundo envío, con clave nueva, choca con el techo.
+        let err = db
+            .guardar_intento(quiz_id, ana, Some("clave-2"), "[1]", 100.0, 1, 1, Some(1))
+            .expect_err("el segundo intento no puede guardarse");
+        assert!(matches!(err, DbError::LimiteAlcanzado(_)), "error: {err:?}");
+        assert_eq!(
+            err.to_string(),
+            "Ya usaste tu único intento en esta actividad",
+            "el mensaje es el mismo que ya ve el cliente"
+        );
+        // El rechazo no deja fila ni consume un número.
+        assert_eq!(filas_intentos(&db), 1);
+        assert_eq!(intentos_guardados(&db, quiz_id, ana), 1);
+
+        // El reenvío de la primera clave gana sobre el techo: es el mismo
+        // intento, no uno nuevo.
+        let repetido = db
+            .guardar_intento(quiz_id, ana, Some("clave-1"), "[0]", 0.0, 0, 1, Some(1))
+            .unwrap();
+        assert!(repetido.reenviado, "el reenvío se anuncia");
+        assert_eq!(repetido.id, primero.id);
+        assert_eq!(repetido.numero, 1);
+        assert_eq!(
+            repetido.respuestas, "[1]",
+            "el reenvío devuelve lo guardado, no el cuerpo nuevo"
+        );
+        assert_eq!(filas_intentos(&db), 1, "el reenvío no duplica");
+
+        // `None` es «los que quiera»: siguen entrando, con número correlativo.
+        let beto = estudiante(&db, "beto", "Beto Ipuana", "3°");
+        for esperado in 1..=3 {
+            let guardado = db
+                .guardar_intento(quiz_id, beto, None, "[1]", 100.0, 1, 1, None)
+                .unwrap();
+            assert_eq!(guardado.numero, esperado, "sin techo no hay rechazo");
+        }
+
+        // Un techo mayor a uno cuenta filas y explica el número exacto.
+        let carla = estudiante(&db, "carla", "Carla Ipuana", "2°");
+        db.guardar_intento(quiz_id, carla, None, "[1]", 100.0, 1, 1, Some(2))
+            .unwrap();
+        db.guardar_intento(quiz_id, carla, None, "[0]", 0.0, 0, 1, Some(2))
+            .unwrap();
+        let err = db
+            .guardar_intento(quiz_id, carla, None, "[1]", 100.0, 1, 1, Some(2))
+            .expect_err("el tercer intento supera un techo de dos");
+        assert_eq!(
+            err.to_string(),
+            "Ya usaste los 2 intentos de esta actividad"
+        );
+        assert_eq!(intentos_guardados(&db, quiz_id, carla), 2);
+
         drop(db);
         limpiar_db(&path);
     }
@@ -2388,11 +2502,11 @@ mod tests {
         let ana = estudiante(&db, "ana", "Ana Perez", "5°");
         let _carla = estudiante(&db, "carla", "Carla Ipuana", "2°");
 
-        db.guardar_intento(quiz_id, zulema, None, "[0]", 40.0, 0, 1)
+        db.guardar_intento(quiz_id, zulema, None, "[0]", 40.0, 0, 1, None)
             .unwrap();
-        db.guardar_intento(quiz_id, ana, None, "[0]", 60.0, 0, 1)
+        db.guardar_intento(quiz_id, ana, None, "[0]", 60.0, 0, 1, None)
             .unwrap();
-        db.guardar_intento(quiz_id, ana, None, "[1]", 90.0, 1, 1)
+        db.guardar_intento(quiz_id, ana, None, "[1]", 90.0, 1, 1, None)
             .unwrap();
 
         let participantes = db.listar_participantes_por_quiz(quiz_id).unwrap();

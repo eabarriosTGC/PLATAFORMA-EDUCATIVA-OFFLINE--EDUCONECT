@@ -4,6 +4,12 @@
 //! Limpia entradas viejas en cada chequeo para no acumular memoria.
 //!
 //! Uso típico: máximo 5 intentos de login por IP en 60 segundos.
+//!
+//! Cada instancia impone **un** techo sobre **una** clave. Cuando una ruta
+//! necesita dos ejes con techos distintos (p. ej. `/api/login`: cuenta y
+//! dispositivo, T18/S16) se usan dos instancias separadas, no dos claves de la
+//! misma: el techo vive en la instancia y variarlo por clave cambiaría la
+//! semántica de este tipo.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

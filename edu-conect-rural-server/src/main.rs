@@ -47,7 +47,15 @@ struct AppState {
     #[cfg(feature = "zim")]
     zim: SharedZim,
     h264_encoder: &'static str,
-    login_limiter: std::sync::Arc<RateLimiter>,
+    /// `/admin/login`: 5 intentos por minuto y por IP. **Sin cambios** (S16):
+    /// no comparte presupuesto con los dos ejes de `/api/login`.
+    admin_login_limiter: std::sync::Arc<RateLimiter>,
+    /// `/api/login`, eje **cuenta** (T18/S16): `MAX_INTENTOS_CUENTA` por ventana
+    /// y por `usuario` normalizado.
+    login_limiter_cuenta: std::sync::Arc<RateLimiter>,
+    /// `/api/login`, eje **dispositivo** (T18/S16): `MAX_INTENTOS_DISPOSITIVO`
+    /// por ventana y por IP.
+    login_limiter_dispositivo: std::sync::Arc<RateLimiter>,
     /// Dirección LAN normalizada (`PUBLIC_BASE_URL`) o `None`.
     public_base_url: Option<String>,
     /// Dirección de escucha configurada (p. ej. `0.0.0.0:8080`).
@@ -122,8 +130,21 @@ fn error_response(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json
 /// Mensaje del limitador de login.
 ///
 /// El mismo texto para `/admin/login` y `/api/login`: el motivo del 429 no
-/// cambia según quién esté intentando entrar (T11).
+/// cambia según quién esté intentando entrar (T11). En `/api/login` tampoco
+/// cambia según cuál de los dos ejes deniegue —cuenta o dispositivo— (T18).
 const MSG_DEMASIADOS_INTENTOS: &str = "Demasiados intentos. Espera 1 minuto y vuelve a intentar.";
+
+/// Ventana de los dos ejes del límite de `/api/login` (T18/S16), en segundos.
+const VENTANA_LIMITE_SEGS: u64 = 60;
+/// Eje **cuenta** de `/api/login` (T18/S16): 5 intentos por ventana y por
+/// `usuario` normalizado. Es la regla del humano: un alumno que se equivoca
+/// bloquea su propia cuenta un minuto.
+const MAX_INTENTOS_CUENTA: usize = 5;
+/// Eje **dispositivo** de `/api/login` (T18/S16): 20 intentos por ventana y por
+/// IP. En este producto una IP es un dispositivo, no una persona: el techo es
+/// más alto para que un aula que comparte una tablet pueda entrar completa, y
+/// sigue protegiendo al servidor de la fuerza bruta repartida entre cuentas.
+const MAX_INTENTOS_DISPOSITIVO: usize = 20;
 
 fn map_db_error(err: DbError) -> (StatusCode, Json<ApiError>) {
     match &err {
@@ -356,7 +377,16 @@ async fn main() {
         #[cfg(feature = "zim")]
         zim: zim.clone(),
         h264_encoder,
-        login_limiter: std::sync::Arc::new(RateLimiter::new(5, 60)),
+        // `/admin/login` conserva su único limitador de 5 por minuto por IP (S16).
+        admin_login_limiter: std::sync::Arc::new(RateLimiter::new(5, 60)),
+        login_limiter_cuenta: std::sync::Arc::new(RateLimiter::new(
+            MAX_INTENTOS_CUENTA,
+            VENTANA_LIMITE_SEGS,
+        )),
+        login_limiter_dispositivo: std::sync::Arc::new(RateLimiter::new(
+            MAX_INTENTOS_DISPOSITIVO,
+            VENTANA_LIMITE_SEGS,
+        )),
         public_base_url,
         listen_addr: listen_addr_text,
     };
@@ -1705,17 +1735,39 @@ async fn registrar_estudiante(
 /// Emite un JWT con `sub = usuario` y `rol`. El token del admin del dispositivo
 /// sale de `/admin/login`, que no cambia.
 ///
-/// T11: comparte el limitador de `/admin/login` —mismo objeto, mismo ámbito por
-/// IP y misma ventana de 5 por minuto— porque aquí la contraseña la elige un
-/// niño o su docente y sin límite es adivinable por fuerza bruta.
+/// T18/S16 — dos ejes independientes, porque en este producto una IP es un
+/// **dispositivo**, no una persona:
+/// - **cuenta** (`usuario` normalizado): `MAX_INTENTOS_CUENTA` por ventana. Un
+///   alumno que se equivoca bloquea su propia cuenta un minuto, nunca el
+///   dispositivo de la clase.
+/// - **dispositivo** (IP): `MAX_INTENTOS_DISPOSITIVO` por ventana, más alto para
+///   que un aula que comparte una tablet pueda entrar completa.
+///
+/// Un `usuario` vacío no tiene cuenta a la que descontarle cupo: solo gasta
+/// presupuesto del dispositivo. Cualquiera de los dos ejes que deniegue devuelve
+/// el mismo 429 con `MSG_DEMASIADOS_INTENTOS`.
 async fn login_usuario(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(payload): Json<LoginPayload>,
 ) -> Result<Json<LoginResponse>, (StatusCode, Json<ApiError>)> {
     let ip = addr.ip().to_string();
-    if !state.login_limiter.check(&ip).await {
-        tracing::warn!("Rate limit excedido para IP {} en /api/login", ip);
+    // La misma normalización que `Database::autenticar_usuario` (trim +
+    // minúsculas): la clave del eje cuenta es la cuenta, no la grafía del intento.
+    let cuenta = payload.usuario.trim().to_lowercase();
+
+    // Eje 1 — la cuenta (S16). Sin `usuario` no hay cuenta que bloquear.
+    if !cuenta.is_empty() && !state.login_limiter_cuenta.check(&cuenta).await {
+        tracing::warn!("Rate limit de cuenta excedido en /api/login");
+        return Err(err_429(MSG_DEMASIADOS_INTENTOS));
+    }
+
+    // Eje 2 — el dispositivo (S16).
+    if !state.login_limiter_dispositivo.check(&ip).await {
+        tracing::warn!(
+            "Rate limit de dispositivo excedido para IP {} en /api/login",
+            ip
+        );
         return Err(err_429(MSG_DEMASIADOS_INTENTOS));
     }
 
@@ -1802,9 +1854,10 @@ async fn admin_login(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(payload): Json<LoginPayload>,
 ) -> Result<Json<LoginResponse>, (StatusCode, Json<ApiError>)> {
-    // Rate limiting: maximo 5 intentos por IP por minuto
+    // Rate limiting: maximo 5 intentos por IP por minuto. Limitador propio,
+    // ajeno a los dos ejes de `/api/login` (T18/S16): esta ruta no cambia.
     let ip = addr.ip().to_string();
-    if !state.login_limiter.check(&ip).await {
+    if !state.admin_login_limiter.check(&ip).await {
         tracing::warn!("Rate limit excedido para IP {}", ip);
         return Err(err_429(MSG_DEMASIADOS_INTENTOS));
     }
@@ -2652,7 +2705,15 @@ impl AppState {
             app_root: dir.clone(),
             paths,
             h264_encoder: "libx264",
-            login_limiter: std::sync::Arc::new(RateLimiter::new(5, 60)),
+            admin_login_limiter: std::sync::Arc::new(RateLimiter::new(5, 60)),
+            login_limiter_cuenta: std::sync::Arc::new(RateLimiter::new(
+                MAX_INTENTOS_CUENTA,
+                VENTANA_LIMITE_SEGS,
+            )),
+            login_limiter_dispositivo: std::sync::Arc::new(RateLimiter::new(
+                MAX_INTENTOS_DISPOSITIVO,
+                VENTANA_LIMITE_SEGS,
+            )),
             public_base_url: None,
             listen_addr: "127.0.0.1:0".to_string(),
         };
@@ -2662,11 +2723,12 @@ impl AppState {
 
 /// Dirección de cliente distinta en cada petición de test.
 ///
-/// `/api/login` y `/admin/login` comparten un limitador de 5 intentos por IP
-/// (T11). Si todas las peticiones de los tests salieran de la misma IP, un test
-/// con varias altas agotaría el límite y fallaría por un motivo ajeno a lo que
-/// prueba. Cada petición de los helpers sale de una IP única; los tests del
-/// límite usan una IP fija a propósito para agotarlo.
+/// `/api/login` limita por IP (T11, eje dispositivo de T18) y `/admin/login`
+/// también, con 5 por minuto. Si todas las peticiones de los tests salieran de
+/// la misma IP, un test con varias altas agotaría el techo del dispositivo y
+/// fallaría por un motivo ajeno a lo que prueba. Cada petición de los helpers
+/// sale de una IP única; los tests del límite usan una IP fija a propósito para
+/// agotarlo.
 #[cfg(all(test, not(feature = "zim")))]
 fn ip_de_prueba() -> SocketAddr {
     static SIGUIENTE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
@@ -4229,7 +4291,11 @@ mod http_admin_alcance {
 }
 
 // ══════════════════════════════════════════════
-//  Tests HTTP del límite de `POST /api/login` (T11)
+//  Tests HTTP del límite de `POST /api/login` (T11 y T18)
+//
+//  T18/S16: `/api/login` se limita en dos ejes independientes —la cuenta y el
+//  dispositivo— y `/admin/login` conserva su limitador único de 5 por minuto
+//  por IP.
 // ══════════════════════════════════════════════
 
 #[cfg(all(test, not(feature = "zim")))]
@@ -4243,19 +4309,25 @@ mod http_login_limite {
     const MSG_LIMITE: &str = "Demasiados intentos. Espera 1 minuto y vuelve a intentar.";
     /// Contraseña de la cuenta que crea el auto-registro de prueba.
     const CLAVE: &str = "clave-nino";
-    /// Mismo límite que `/admin/login`: 5 intentos por minuto e IP.
-    const LIMITE: usize = 5;
+    /// Contraseña inicial del admin del dispositivo (`AppState::for_test`).
+    const CLAVE_ADMIN: &str = "test-password-segura-1234";
+    /// Eje cuenta (S16): 5 intentos por minuto y por usuario normalizado.
+    const LIMITE_CUENTA: usize = 5;
+    /// Eje dispositivo (S16): 20 por minuto y por IP, para que un aula que
+    /// comparte una tablet no se bloquee a sí misma.
+    const LIMITE_DISPOSITIVO: usize = 20;
 
-    /// Una petición de login desde una IP concreta: (estado, cuerpo crudo).
-    async fn login(
+    /// Una petición de login a `uri` desde una IP concreta: (estado, cuerpo crudo).
+    async fn login_en(
         router: &Router,
+        uri: &str,
         ip: &str,
         usuario: &str,
         password: &str,
     ) -> (StatusCode, String) {
         let request = Request::builder()
             .method("POST")
-            .uri("/api/login")
+            .uri(uri)
             .extension(ConnectInfo(ip.parse::<SocketAddr>().expect("IP de test")))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
@@ -4275,25 +4347,39 @@ mod http_login_limite {
         (estado, String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    /// Login de alumno/docente contra `/api/login` desde una IP concreta.
+    async fn login(
+        router: &Router,
+        ip: &str,
+        usuario: &str,
+        password: &str,
+    ) -> (StatusCode, String) {
+        login_en(router, "/api/login", ip, usuario, password).await
+    }
+
+    /// Login del admin del dispositivo contra `/admin/login` desde una IP concreta.
+    async fn login_admin(
+        router: &Router,
+        ip: &str,
+        usuario: &str,
+        password: &str,
+    ) -> (StatusCode, String) {
+        login_en(router, "/admin/login", ip, usuario, password).await
+    }
+
     fn como_json(cuerpo: &str) -> serde_json::Value {
         serde_json::from_str(cuerpo).unwrap_or_else(|e| panic!("JSON invalido: {cuerpo} ({e})"))
     }
 
-    /// Router con un alumno ya registrado: el alta no está limitada a propósito.
-    ///
-    /// Devuelve también el secreto JWT para decodificar los tokens emitidos.
-    async fn con_alumno(tag: &str) -> (Router, String, PathBuf) {
-        let (state, dir) = AppState::for_test(tag);
-        let secret = state.db.jwt_secret.clone();
-        let router = app(state);
-
+    /// Auto-registro de un alumno (S3) sin entrar: el alta no está limitada a propósito.
+    async fn registrar(router: &Router, usuario: &str, nombre: &str, clave: &str) {
         let peticion = Request::builder()
             .method("POST")
             .uri("/api/usuarios")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 serde_json::json!({
-                    "usuario": "ana", "nombre": "Ana Perez", "password": CLAVE
+                    "usuario": usuario, "nombre": nombre, "password": clave
                 })
                 .to_string(),
             ))
@@ -4303,8 +4389,26 @@ mod http_login_limite {
             .oneshot(peticion)
             .await
             .expect("el router debe responder");
-        assert_eq!(respuesta.status(), StatusCode::CREATED);
+        let estado = respuesta.status();
+        let bytes = axum::body::to_bytes(respuesta.into_body(), usize::MAX)
+            .await
+            .expect("cuerpo legible");
+        assert_eq!(
+            estado,
+            StatusCode::CREATED,
+            "alta de {usuario}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
 
+    /// Router con un alumno ya registrado.
+    ///
+    /// Devuelve también el secreto JWT para decodificar los tokens emitidos.
+    async fn con_alumno(tag: &str) -> (Router, String, PathBuf) {
+        let (state, dir) = AppState::for_test(tag);
+        let secret = state.db.jwt_secret.clone();
+        let router = app(state);
+        registrar(&router, "ana", "Ana Perez", CLAVE).await;
         (router, secret, dir)
     }
 
@@ -4331,46 +4435,103 @@ mod http_login_limite {
     }
 
     #[tokio::test]
-    async fn se_bloquea_la_ip_tras_exceder_el_limite_y_no_a_las_demas() {
-        // T11: mismo limitador, mismo ámbito (por IP) y misma ventana que
-        // `/admin/login`. El bloqueo es de la IP, no de la cuenta ni del equipo.
-        let (router, _secret, dir) = con_alumno("login-limite-excedido").await;
+    async fn un_alumno_que_se_equivoca_bloquea_su_cuenta_y_no_el_dispositivo() {
+        // T18/S16, la regla del humano: «un chico que se equivoca bloquea su
+        // propia cuenta un minuto, nunca el dispositivo de la clase».
+        //
+        // Reemplaza a `se_bloquea_la_ip_tras_exceder_el_limite_y_no_a_las_demas`:
+        // el bloqueo ya no es del dispositivo a los 5 intentos, es de la cuenta.
+        let (router, _secret, dir) = con_alumno("login-limite-cuenta").await;
+        registrar(&router, "beto", "Beto Ruiz", CLAVE).await;
         const IP: &str = "10.42.1.7:5555";
-        const OTRA_IP: &str = "10.42.1.8:5555";
 
-        // Los 5 intentos dentro del límite pasan; el 5º es el último que cuenta.
-        for intento in 1..=LIMITE {
+        // Los 5 intentos dentro del techo de la cuenta pasan.
+        for intento in 1..=LIMITE_CUENTA {
             let (estado, cuerpo) = login(&router, IP, "ana", CLAVE).await;
             assert_eq!(
                 estado,
                 StatusCode::OK,
-                "intento {intento} dentro del límite: {cuerpo}"
+                "intento {intento} de ana dentro de su cupo: {cuerpo}"
             );
         }
 
-        // El siguiente, con la contraseña correcta, se rechaza por IP.
+        // El sexto, con la contraseña correcta, es 429: la cuenta de `ana` queda
+        // bloqueada un minuto aunque el dispositivo solo gastó 5 de sus 20.
         let (estado, cuerpo) = login(&router, IP, "ana", CLAVE).await;
         assert_eq!(
             estado,
             StatusCode::TOO_MANY_REQUESTS,
-            "el sexto intento debe ser 429: {cuerpo}"
+            "el sexto intento de la misma cuenta debe ser 429: {cuerpo}"
         );
         assert_eq!(
             como_json(&cuerpo)["error"],
             MSG_LIMITE,
-            "mensaje en español, igual al de /admin/login: {cuerpo}"
+            "mismo mensaje que /admin/login: {cuerpo}"
         );
         assert!(
             !cuerpo.contains("token"),
             "el 429 no emite token: {cuerpo}"
         );
 
-        // Otra IP entra sin problemas: el ámbito es la IP, no la cuenta.
-        let (estado, cuerpo) = login(&router, OTRA_IP, "ana", CLAVE).await;
+        // Desde la MISMA IP y acto seguido, otro alumno entra: la clase no queda
+        // castigada por el error de un compañero.
+        let (estado, cuerpo) = login(&router, IP, "beto", CLAVE).await;
         assert_eq!(
             estado,
             StatusCode::OK,
-            "otra IP no queda bloqueada: {cuerpo}"
+            "otra cuenta desde la misma IP entra en el acto: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["usuario"], "beto");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn el_aula_entra_completa_desde_una_sola_ip() {
+        // T18/S16: una tablet por aula. Veinte alumnos distintos entran desde la
+        // misma IP sin bloquearse; el techo del dispositivo protege el servidor
+        // a partir del intento 21.
+        let (state, dir) = AppState::for_test("login-limite-aula");
+        let router = app(state);
+        const IP: &str = "10.42.4.1:5555";
+        const OTRA_IP: &str = "10.42.4.2:5555";
+
+        let alumnos: Vec<String> = (1..=LIMITE_DISPOSITIVO)
+            .map(|n| format!("aula{n:02}"))
+            .collect();
+        for alumno in &alumnos {
+            registrar(&router, alumno, "Alumno del aula", CLAVE).await;
+        }
+        // El alumno 21: su cuenta está intacta, pero el dispositivo ya no tiene cupo.
+        registrar(&router, "aula21", "Alumno del aula", CLAVE).await;
+
+        for (indice, alumno) in alumnos.iter().enumerate() {
+            let (estado, cuerpo) = login(&router, IP, alumno, CLAVE).await;
+            assert_eq!(
+                estado,
+                StatusCode::OK,
+                "alumno {} de {} dentro del techo del dispositivo: {cuerpo}",
+                indice + 1,
+                LIMITE_DISPOSITIVO
+            );
+            assert_eq!(como_json(&cuerpo)["usuario"], *alumno);
+        }
+
+        // Intento 21 desde la misma IP: 429 con el mensaje de siempre.
+        let (estado, cuerpo) = login(&router, IP, "aula21", CLAVE).await;
+        assert_eq!(
+            estado,
+            StatusCode::TOO_MANY_REQUESTS,
+            "el intento 21 desde el mismo dispositivo debe ser 429: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["error"], MSG_LIMITE, "{cuerpo}");
+
+        // El 429 es del dispositivo, no de la cuenta: `aula21` entra desde otra IP.
+        let (estado, cuerpo) = login(&router, OTRA_IP, "aula21", CLAVE).await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "la misma cuenta desde otra IP entra: {cuerpo}"
         );
 
         let _ = std::fs::remove_dir_all(dir);
@@ -4378,12 +4539,13 @@ mod http_login_limite {
 
     #[tokio::test]
     async fn las_claves_equivocadas_tambien_cuentan_para_el_limite() {
-        // T11: el riesgo real es adivinar la clave de un niño por fuerza bruta.
-        // Un intento fallido consume cupo igual que uno correcto.
+        // T11/T18: el riesgo real es adivinar la clave de un niño por fuerza
+        // bruta. Un intento fallido consume cupo de la CUENTA igual que uno
+        // correcto: 5 fallos bloquean el sexto, aunque llegue con la clave buena.
         let (router, _secret, dir) = con_alumno("login-limite-fallidos").await;
         const IP: &str = "10.42.2.9:5555";
 
-        for intento in 1..=LIMITE {
+        for intento in 1..=LIMITE_CUENTA {
             let (estado, cuerpo) = login(&router, IP, "ana", "clave-equivocada").await;
             assert_eq!(
                 estado,
@@ -4392,7 +4554,7 @@ mod http_login_limite {
             );
         }
 
-        // Con el cupo agotado, ni la contraseña correcta pasa.
+        // Con el cupo de la cuenta agotado, ni la contraseña correcta pasa.
         let (estado, cuerpo) = login(&router, IP, "ana", CLAVE).await;
         assert_eq!(
             estado,
@@ -4400,6 +4562,114 @@ mod http_login_limite {
             "el cupo agotado bloquea incluso la clave correcta: {cuerpo}"
         );
         assert_eq!(como_json(&cuerpo)["error"], MSG_LIMITE);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn el_presupuesto_de_la_cuenta_usa_el_usuario_normalizado_y_no_la_ip() {
+        // T18/S16: la clave del eje cuenta es el `usuario` ya normalizado —el
+        // mismo `trim` + minúsculas que usa el login para buscar la fila—, así
+        // que la grafía y la IP no abren un cupo nuevo.
+        let (router, _secret, dir) = con_alumno("login-limite-normalizado").await;
+        const IP: &str = "10.42.3.5:5555";
+        const OTRA_IP: &str = "10.42.3.6:5555";
+
+        for intento in 1..=LIMITE_CUENTA {
+            let (estado, cuerpo) = login(&router, IP, "ana", "clave-equivocada").await;
+            assert_eq!(
+                estado,
+                StatusCode::UNAUTHORIZED,
+                "intento fallido {intento}: {cuerpo}"
+            );
+        }
+
+        // Otra grafía del mismo usuario y desde otra IP: la cuenta sigue bloqueada.
+        let (estado, cuerpo) = login(&router, OTRA_IP, "  ANA  ", CLAVE).await;
+        assert_eq!(
+            estado,
+            StatusCode::TOO_MANY_REQUESTS,
+            "la cuenta se normaliza y el cupo no depende de la IP: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["error"], MSG_LIMITE);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn un_usuario_vacio_no_gasta_presupuesto_de_cuenta() {
+        // T18/S16: solo se cuenta cuando se envió un `usuario` no vacío. Sin
+        // cuenta a la que descontar, los envíos vacíos siguen siendo 401 y el
+        // aula conserva intacto el cupo de sus cuentas.
+        let (router, _secret, dir) = con_alumno("login-limite-vacio").await;
+        const IP: &str = "10.42.5.1:5555";
+
+        for intento in 1..=LIMITE_CUENTA + 1 {
+            let (estado, cuerpo) = login(&router, IP, "", "lo-que-sea").await;
+            assert_eq!(
+                estado,
+                StatusCode::UNAUTHORIZED,
+                "envío vacío {intento} no debe ser 429: {cuerpo}"
+            );
+        }
+
+        // La cuenta real, desde la misma IP, conserva su presupuesto completo.
+        for intento in 1..=LIMITE_CUENTA {
+            let (estado, cuerpo) = login(&router, IP, "ana", CLAVE).await;
+            assert_eq!(
+                estado,
+                StatusCode::OK,
+                "ana, intento {intento} tras los envíos vacíos: {cuerpo}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn admin_login_conserva_su_limite_de_5_por_ip() {
+        // T18/S16 diferencial: `/admin/login` no cambia. Sigue siendo un solo
+        // limitador de 5 intentos por minuto por IP.
+        let (state, dir) = AppState::for_test("login-limite-admin");
+        let router = app(state);
+        const IP: &str = "10.42.6.1:5555";
+        const OTRA_IP: &str = "10.42.6.2:5555";
+
+        for intento in 1..=5 {
+            let (estado, cuerpo) = login_admin(&router, IP, "admin", "clave-equivocada").await;
+            assert_eq!(
+                estado,
+                StatusCode::UNAUTHORIZED,
+                "intento fallido {intento} del admin: {cuerpo}"
+            );
+        }
+
+        // El sexto desde la misma IP es 429, incluso con la clave correcta.
+        let (estado, cuerpo) = login_admin(&router, IP, "admin", CLAVE_ADMIN).await;
+        assert_eq!(
+            estado,
+            StatusCode::TOO_MANY_REQUESTS,
+            "el sexto intento del admin debe ser 429: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["error"], MSG_LIMITE);
+
+        // Sigue siendo el mismo ámbito de antes: 5 por minuto y por IP.
+        let (estado, cuerpo) = login_admin(&router, OTRA_IP, "admin", CLAVE_ADMIN).await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "otra IP no queda bloqueada en /admin/login: {cuerpo}"
+        );
+
+        // Consecuencia obligada de tener limitadores distintos: agotar
+        // `/admin/login` no arrastra cupo de `/api/login` desde la misma IP.
+        registrar(&router, "ana", "Ana Perez", CLAVE).await;
+        let (estado, cuerpo) = login(&router, IP, "ana", CLAVE).await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "el limitador de /admin/login no consume el del eje dispositivo: {cuerpo}"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

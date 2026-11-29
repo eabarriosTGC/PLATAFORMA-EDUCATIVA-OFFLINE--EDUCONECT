@@ -85,6 +85,32 @@ límite (`R1-001`). Y `GET /api/profesor/quizzes/{id}/participantes` revalida el
 base**, no en el JWT, igual que hace el responder (`R1-002`, E11).
 > Hallazgos informativos de la revisión nativa aprobada (`lineage review-19a5d368bd3ffd6b`).
 
+**S16.** El límite de intentos de login se cuenta en **dos ejes**: por cuenta y por dispositivo, con techos
+distintos. Un alumno que se equivoca bloquea **su propia cuenta** un minuto, nunca el dispositivo de la clase.
+`/admin/login` conserva su límite actual (5 por minuto por IP) sin cambios.
+> «C es la que corresponde para este producto… un chico que se equivoca bloquea su propia cuenta un minuto,
+> nunca el dispositivo de la clase.» (`L14`)
+
+**S17.** El docente elige por quiz: **un solo intento** o **los que quiera**. Se cuenta por filas guardadas:
+un reenvío del mismo intento no consume uno nuevo, y un envío que nunca llegó no gastó nada.
+
+**S18.** El docente decide si al terminar se **muestran las respuestas correctas**. Sin habilitarlo, el alumno
+ve sólo su puntaje.
+> «Otra opción, si el profesor desea que se vea las respuestas correcta al quizz, lo habilita, sino, solo
+> muestra el puntaje» (`L14`)
+
+**L14.** Cuarta ronda de decisiones del humano (verbatim, dos puntos):
+> «La C me suena mejor: C es la que corresponde para este producto… La regla queda fácil de explicar: un chico
+> que se equivoca bloquea su propia cuenta un minuto, nunca el dispositivo de la clase.»
+> «Otra opción, si el profesor desea que se vea las respuestas correcta al quizz, lo habilita, sino, solo
+> muestra el puntaje»
+
+**L15.** Investigación de los 965 s que tardó `http_usuarios` en la verificación de T10/T11. **No reproduce.**
+Mismo código y misma máquina: 965 s en paralelo durante esa verificación, 85 s en secuencia y **37 s en
+paralelo con la máquina libre**. Fue carga del entorno, no una regresión del limitador ni del guard. Quedan
+como deuda real, aunque no eran la causa, que cada test siembra el catálogo completo y que `for_test` muta
+`std::env` desde todos los hilos.
+
 ### Notas de diseño que estas specs obligan
 
 - **`usuario` es inmutable para todos**, incluido el admin. Cambiarlo es cambiar de persona: los intentos
@@ -138,6 +164,8 @@ base**, no en el JWT, igual que hace el responder (`R1-002`, E11).
 | T9 | Contraseña de emergencia: `POST /api/profesor/usuarios/{id}/credencial-emergencia` (sin sesión del alumno), marca `credencial_emergencia = 1`, auditada; el login informa `debe_cambiar_password` y el cambio propio apaga la marca | S11-S12 | inline | sí |
 | T15 | Acotar cantidad y tamaño de `respuestas` antes de persistir un intento | S15 | inline | sí |
 | T16 | `participantes` revalida el rol en la base en vez de confiar en el JWT | S15 | inline | sí |
+| T18 | Límite de login en dos ejes: por cuenta (5/min) y por dispositivo (techo alto), sin tocar `/admin/login` | S16 | inline | sí |
+| T17 | Modo de intentos por quiz (uno solo o ilimitado) + interruptor de mostrar respuestas al terminar | S17-S18 | inline | sí |
 
 ---
 

@@ -13,11 +13,24 @@
 //! 2. Toda lectura de socket lleva `connect_timeout` y `set_read_timeout`.
 //! 3. `Servidor` mata al hijo al salir de ámbito, incluso si una aserción entra
 //!    en pánico: nunca queda un servidor huérfano ni una tubería abierta.
+//! 4. **Un solo servidor a la vez en todo el target** (`turno_exclusivo`). El
+//!    binario siembra el catálogo completo **antes** de abrir el listener
+//!    (`main.rs`: `Database::open` precede a `TcpListener::bind`), así que trece
+//!    pruebas en paralelo levantan hasta trece arranques sembrando a la vez. Bajo
+//!    carga eso se pasa del tope de `/health` y seis pruebas fallan por
+//!    inanición, no por un defecto del producto (L17 de
+//!    `odd/tasks/usuarios-roles-y-alta.md`). El turno deja la carga del target
+//!    igual al caso `--test-threads=1`, que es el que nunca falló.
+//! 5. **El fallo se nombra**: el pánico del `spawn` incluye el escenario, el
+//!    programa y el CWD del hijo, más el error del sistema operativo; la espera de
+//!    `/health` informa motivo, intentos, última respuesta y último error de
+//!    socket. Un `expect` pelado ya ocultó una causa una vez (L17).
 
 use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Nombre del ejecutable, con el sufijo de la plataforma.
@@ -38,23 +51,53 @@ const LIMITE_ARRANQUE: Duration = Duration::from_secs(60);
 
 struct Servidor {
     hijo: Child,
+    /// Prueba que lo lanzó. Va en todos los mensajes de fallo: es el dato que
+    /// convierte «lanzar el binario» en un diagnóstico (L17).
+    escenario: &'static str,
 }
 
 impl Servidor {
-    fn lanzar(cmd: &mut Command) -> Self {
+    /// Lanza el binario real.
+    ///
+    /// Un error de `spawn` es del sistema operativo, no del producto: `EAGAIN`/
+    /// `ENOMEM` por presión de procesos bajo carga, `ENOENT` si el CWD o el
+    /// programa no existen, `EACCES` por permisos. El pánico nombra el escenario,
+    /// el programa y el CWD del hijo para que el error del sistema no quede sin
+    /// contexto.
+    fn lanzar(cmd: &mut Command, escenario: &'static str) -> Self {
         let hijo = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("lanzar el binario");
-        Self { hijo }
+            .unwrap_or_else(|e| {
+                panic!(
+                    "«{escenario}»: no se pudo lanzar el binario real: {e}\n\
+                     programa: {}\n\
+                     CWD del hijo: {}",
+                    cmd.get_program().to_string_lossy(),
+                    cmd.get_current_dir()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_else(|| "<el del test>".to_string()),
+                )
+            });
+        Self { hijo, escenario }
+    }
+
+    /// `Some(estado)` si el proceso ya terminó; `None` si sigue vivo.
+    fn estado_si_termino(&mut self) -> Option<ExitStatus> {
+        self.hijo.try_wait().unwrap_or_else(|e| {
+            panic!(
+                "«{}»: no se pudo consultar el estado del hijo: {e}",
+                self.escenario
+            )
+        })
     }
 
     /// Espera **acotada**. `None` si el proceso sigue vivo al cumplirse el tope.
     fn esperar_salida(&mut self, limite: Duration) -> Option<ExitStatus> {
         let tope = Instant::now() + limite;
         loop {
-            match self.hijo.try_wait().expect("consultar el estado del hijo") {
+            match self.estado_si_termino() {
                 Some(estado) => return Some(estado),
                 None if Instant::now() >= tope => return None,
                 None => std::thread::sleep(Duration::from_millis(50)),
@@ -64,10 +107,7 @@ impl Servidor {
 
     /// `true` si el proceso ya terminó (murió o salió por su cuenta).
     fn termino(&mut self) -> bool {
-        self.hijo
-            .try_wait()
-            .expect("consultar el estado del hijo")
-            .is_some()
+        self.estado_si_termino().is_some()
     }
 
     /// Lee lo que el hijo alcanzó a escribir.
@@ -113,8 +153,12 @@ impl Drop for Servidor {
 /// Reemplaza a `Command::output()`: sobre un proceso que se queda sirviendo,
 /// `output()` bloquea indefinidamente y sin imprimir nada. Aquí el tope es
 /// explícito, el hijo se mata y la salida ya emitida se conserva como evidencia.
-fn ejecutar_y_terminar(cmd: &mut Command, limite: Duration) -> (ExitStatus, String) {
-    let mut servidor = Servidor::lanzar(cmd);
+fn ejecutar_y_terminar(
+    cmd: &mut Command,
+    escenario: &'static str,
+    limite: Duration,
+) -> (ExitStatus, String) {
+    let mut servidor = Servidor::lanzar(cmd, escenario);
     let estado = servidor.esperar_salida(limite);
     // Con `Some` el proceso ya terminó y sus tuberías están en EOF; con `None`
     // hay que matarlo antes de leer, nunca leer de un servidor vivo.
@@ -123,7 +167,7 @@ fn ejecutar_y_terminar(cmd: &mut Command, limite: Duration) -> (ExitStatus, Stri
         None => {
             let salida = servidor.matar_y_leer();
             panic!(
-                "el proceso no terminó en {limite:?}: se lo mató. \
+                "«{escenario}»: el proceso no terminó en {limite:?}: se lo mató. \
                  Un arranque inválido debe salir, no quedarse sirviendo. salida:\n{}{}",
                 salida.0, salida.1
             );
@@ -133,6 +177,31 @@ fn ejecutar_y_terminar(cmd: &mut Command, limite: Duration) -> (ExitStatus, Stri
         estado.expect("estado confirmado arriba"),
         format!("{out}{err}"),
     )
+}
+
+/// Turno exclusivo de la suite: una sola prueba arranca servidores a la vez.
+///
+/// No es un reintento ni una espera más larga: es la cota de concurrencia de
+/// este target. Sin ella, `cargo test` corre trece pruebas en paralelo y cada una
+/// levanta el binario real, que siembra el catálogo completo antes de abrir el
+/// listener; con la máquina además cargada, el arranque se pasó de
+/// `LIMITE_ARRANQUE` y seis pruebas fallaron por inanición (reproducido: cinco
+/// instancias del target a la vez, 6/13 fallos en las cinco). Con el turno la
+/// carga del target es la de `--test-threads=1`, el modo que nunca falló.
+///
+/// Precio explícito: el target tarda la **suma** de las pruebas, no el máximo. La
+/// suma es lo que ya costaba el modo `--test-threads=1` (medido con el binario
+/// compilado: 46-76 s por corrida con la máquina libre, hasta 344 s con la máquina
+/// ocupada por otra compilación). El turno no hace más caro ese camino: lo vuelve
+/// el único.
+fn turno_exclusivo() -> MutexGuard<'static, ()> {
+    static TURNO: OnceLock<Mutex<()>> = OnceLock::new();
+    TURNO
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        // Una prueba que entra en pánico envenena el mutex; las demás no deben
+        // caer por eso: el recurso protegido (CPU, puertos, /tmp) sigue sano.
+        .unwrap_or_else(|envenenado| envenenado.into_inner())
 }
 
 fn dir_unico(tag: &str) -> PathBuf {
@@ -145,24 +214,42 @@ fn dir_unico(tag: &str) -> PathBuf {
 /// `GET` HTTP/1.1 mínimo, sin dependencias: (código, cuerpo en minúsculas).
 /// Toda operación de red tiene tope: conectar y leer.
 fn http_get(addr: SocketAddr, ruta: &str) -> Option<(u16, String)> {
+    http_get_con_motivo(addr, ruta).ok()
+}
+
+/// Igual que `http_get`, pero conservando el **motivo** del fallo.
+///
+/// La diferencia importa al diagnosticar un arranque: «conectar: Connection
+/// refused» dice que el listener no existe todavía, mientras que «respuesta sin
+/// código HTTP» dice que el listener sí está. Un `Option` confunde las dos.
+fn http_get_con_motivo(addr: SocketAddr, ruta: &str) -> Result<(u16, String), String> {
     use std::io::Write as _;
 
-    let mut flujo = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
-    flujo.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+    let mut flujo = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|e| format!("conectar a {addr}: {e}"))?;
+    flujo
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| format!("fijar el tope de lectura: {e}"))?;
     write!(
         flujo,
         "GET {ruta} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     )
-    .ok()?;
+    .map_err(|e| format!("enviar la petición: {e}"))?;
     let mut crudo = Vec::new();
-    flujo.read_to_end(&mut crudo).ok()?;
+    flujo
+        .read_to_end(&mut crudo)
+        .map_err(|e| format!("leer la respuesta: {e}"))?;
     let texto = String::from_utf8_lossy(&crudo).into_owned();
-    let codigo = texto.split_whitespace().nth(1)?.parse().ok()?;
+    let codigo = texto
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| format!("respuesta sin código HTTP: {:.120}", texto))?;
     let cuerpo = texto
         .split_once("\r\n\r\n")
         .map(|(_, c)| c.to_string())
         .unwrap_or_default();
-    Some((codigo, cuerpo.to_lowercase()))
+    Ok((codigo, cuerpo.to_lowercase()))
 }
 
 /// Solicitud HTTP/1.1 mínima con método y cuerpo JSON opcional: (código, cuerpo
@@ -232,6 +319,7 @@ fn contiene_archivo(dir: &Path, nombre: &str) -> bool {
 
 #[test]
 fn sin_jwt_secret_no_crea_directorios() {
+    let _turno = turno_exclusivo();
     let base = dir_unico("sin-jwt");
     let data_dir = base.join("data");
 
@@ -242,6 +330,7 @@ fn sin_jwt_secret_no_crea_directorios() {
             .env_remove("ADMIN_INITIAL_PASSWORD")
             .env("DATA_DIR", &data_dir)
             .env("LISTEN_ADDR", "127.0.0.1:0"),
+        "sin_jwt_secret_no_crea_directorios",
         LIMITE_SALIDA,
     );
 
@@ -264,6 +353,7 @@ fn sin_jwt_secret_no_crea_directorios() {
 
 #[test]
 fn con_configuracion_valida_crea_los_directorios() {
+    let _turno = turno_exclusivo();
     let base = dir_unico("valida");
     let data_dir = base.join("data");
 
@@ -274,6 +364,7 @@ fn con_configuracion_valida_crea_los_directorios() {
             .env("ADMIN_INITIAL_PASSWORD", "arranque-test-password-1234")
             .env("DATA_DIR", &data_dir)
             .env("LISTEN_ADDR", "127.0.0.1:0"),
+        "con_configuracion_valida_crea_los_directorios",
     );
 
     // Un arranque válido se queda sirviendo: se espera el efecto observado, no
@@ -350,19 +441,70 @@ fn puerto_libre() -> u16 {
     listener.local_addr().expect("addr").port()
 }
 
-fn esperar_arranque(servidor: &mut Servidor, addr: SocketAddr, limite: Duration) -> bool {
-    let tope = Instant::now() + limite;
-    while Instant::now() < tope {
-        if matches!(http_get(addr, "/health"), Some((200, _))) {
-            return true;
+/// Espera a que `/health` responda 200. En fallo devuelve el **motivo** con la
+/// evidencia recogida: intentos, tiempo, última respuesta HTTP y último error de
+/// socket.
+///
+/// La distinción que hace útil el mensaje: el binario siembra la base antes de
+/// abrir el listener, así que un arranque bajo carga puede pasar todo el tope sin
+/// aceptar una sola conexión. «no arrancó» a secas no distingue eso de un puerto
+/// ocupado, de un CWD incorrecto o de un binario que murió.
+fn esperar_arranque(
+    servidor: &mut Servidor,
+    addr: SocketAddr,
+    limite: Duration,
+) -> Result<(), String> {
+    let inicio = Instant::now();
+    let mut intentos: u32 = 0;
+    let mut ultimo_error = String::from("todavía no se intentó conectar");
+    let mut ultima_respuesta: Option<String> = None;
+
+    loop {
+        intentos += 1;
+        match http_get_con_motivo(addr, "/health") {
+            Ok((200, _)) => return Ok(()),
+            Ok((codigo, cuerpo)) => {
+                ultima_respuesta = Some(format!("código {codigo}, cuerpo «{:.120}»", cuerpo));
+            }
+            Err(e) => ultimo_error = e,
         }
-        // Si murió, no va a responder nunca: no se espera el tope completo.
-        if servidor.termino() {
-            return false;
+
+        // Si murió, no va a responder nunca: no se espera el tope completo. El
+        // hijo ya terminó, así que leer sus tuberías no puede bloquear.
+        if let Some(estado) = servidor.estado_si_termino() {
+            let (out, err) = servidor.leer();
+            return Err(format!(
+                "«{}»: el servidor salió con {estado} antes de que {addr}/health respondiera 200 \
+                 (intento {intentos}, tras {:?}). salida:\n{out}{err}",
+                servidor.escenario,
+                inicio.elapsed()
+            ));
+        }
+        if inicio.elapsed() >= limite {
+            let respuesta = match ultima_respuesta {
+                Some(r) => format!("última respuesta HTTP: {r}"),
+                None => "nunca hubo respuesta HTTP (el listener no llegó a aceptar, o colgó sin \
+                         contestar)"
+                    .to_string(),
+            };
+            return Err(format!(
+                "«{}»: {addr}/health no respondió 200 en {limite:?}: {intentos} intentos, {respuesta}, \
+                 último error de socket: {ultimo_error}",
+                servidor.escenario
+            ));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    false
+}
+
+/// Aserción de arranque con evidencia: si la espera falló, mata al hijo y falla
+/// con el motivo **más** su salida. Si arrancó, el servidor sigue vivo para
+/// seguir usándolo.
+fn exigir_arranque(servidor: &mut Servidor, espera: Result<(), String>, contexto: &str) {
+    if let Err(motivo) = espera {
+        let (out, err) = servidor.matar_y_leer();
+        panic!("{contexto}: {motivo}. salida:\n{out}{err}");
+    }
 }
 
 fn comando_servidor(app: &Path, data: &Path, cwd: &Path, puerto: u16) -> Command {
@@ -413,6 +555,7 @@ const TRAVESIAS: [&str; 4] = [
 /// dashboard, la lista de `/api/modulos` y las travesías de ruta.
 #[test]
 fn app_root_no_depende_del_cwd() {
+    let _turno = turno_exclusivo();
     let base = paquete("tres-cwd");
     let app = base.join("app");
     let data = base.join("data");
@@ -445,12 +588,15 @@ fn app_root_no_depende_del_cwd() {
         std::fs::create_dir_all(&cwd).ok();
         let puerto = puerto_libre();
         let addr: SocketAddr = format!("127.0.0.1:{puerto}").parse().expect("addr");
-        let mut servidor = Servidor::lanzar(&mut comando_servidor(&app, &data, &cwd, puerto));
+        let mut servidor = Servidor::lanzar(
+            &mut comando_servidor(&app, &data, &cwd, puerto),
+            "app_root_no_depende_del_cwd",
+        );
 
-        let listo = esperar_arranque(&mut servidor, addr, LIMITE_ARRANQUE);
+        let espera = esperar_arranque(&mut servidor, addr, LIMITE_ARRANQUE);
         let mut respuestas = Vec::new();
         let mut travesias = Vec::new();
-        if listo {
+        if espera.is_ok() {
             for (uri, _) in rutas {
                 respuestas.push(http_get(addr, uri).unwrap_or((0, String::new())));
             }
@@ -459,12 +605,10 @@ fn app_root_no_depende_del_cwd() {
             }
         }
 
-        let (out, err) = servidor.matar_y_leer();
-
-        assert!(
-            listo,
-            "el paquete no arrancó desde el CWD {}: /health nunca respondió 200. salida:\n{out}{err}",
-            cwd.display()
+        exigir_arranque(
+            &mut servidor,
+            espera,
+            &format!("el paquete no arrancó desde el CWD {}", cwd.display()),
         );
         por_cwd.push((cwd.display().to_string(), respuestas));
         travesias_por_cwd.push((cwd.display().to_string(), travesias));
@@ -541,6 +685,7 @@ fn app_root_no_depende_del_cwd() {
 /// no se sustituye por el CWD ni por otro candidato: se falla y se nombra.
 #[test]
 fn app_root_inexistente_falla_antes_de_crear_nada() {
+    let _turno = turno_exclusivo();
     let base = dir_unico("d03-app-root-ausente");
     let data_dir = base.join("data");
     let app_root = base.join("no-existe");
@@ -553,6 +698,7 @@ fn app_root_inexistente_falla_antes_de_crear_nada() {
             .env("ADMIN_INITIAL_PASSWORD", "d03-password-segura-1234")
             .env("DATA_DIR", &data_dir)
             .env("LISTEN_ADDR", "127.0.0.1:0"),
+        "app_root_inexistente_falla_antes_de_crear_nada",
         LIMITE_SALIDA,
     );
 
@@ -585,6 +731,7 @@ fn app_root_inexistente_falla_antes_de_crear_nada() {
 fn data_dir_no_escribible_falla_antes_de_crear_nada() {
     use std::os::unix::fs::PermissionsExt;
 
+    let _turno = turno_exclusivo();
     let base = dir_unico("d03-no-escribible");
     let data_dir = base.join("solo-lectura");
     std::fs::create_dir_all(&data_dir).expect("crear DATA_DIR del test");
@@ -598,6 +745,7 @@ fn data_dir_no_escribible_falla_antes_de_crear_nada() {
             .env("ADMIN_INITIAL_PASSWORD", "d03-password-segura-1234")
             .env("DATA_DIR", &data_dir)
             .env("LISTEN_ADDR", "127.0.0.1:0"),
+        "data_dir_no_escribible_falla_antes_de_crear_nada",
         LIMITE_SALIDA,
     );
 
@@ -635,6 +783,7 @@ fn data_dir_no_escribible_falla_antes_de_crear_nada() {
 /// ruta resuelta. Nunca migrar en automático ni ignorar el archivo.
 #[test]
 fn base_de_instalacion_anterior_no_se_abandona_en_silencio() {
+    let _turno = turno_exclusivo();
     let base = dir_unico("d03-heredada");
     let heredada = base.join("data").join("educonect.db");
     escribir(&heredada, "base de datos de la instalación anterior");
@@ -654,6 +803,7 @@ fn base_de_instalacion_anterior_no_se_abandona_en_silencio() {
             .env("JWT_SECRET", "x".repeat(48))
             .env("ADMIN_INITIAL_PASSWORD", "d03-password-segura-1234")
             .env("LISTEN_ADDR", "127.0.0.1:0"),
+        "base_de_instalacion_anterior_no_se_abandona_en_silencio",
         LIMITE_SALIDA,
     );
 
@@ -704,6 +854,7 @@ fn base_de_instalacion_anterior_no_se_abandona_en_silencio() {
 /// arrancaría sirviendo. Arrancar sirviendo sería la pérdida de datos.
 #[test]
 fn data_dir_declarada_usa_la_base_existente_y_no_crea_otra() {
+    let _turno = turno_exclusivo();
     let base = dir_unico("d03-reutiliza");
     let data_dir = base.join("data");
     let heredada = data_dir.join("educonect.db");
@@ -719,7 +870,11 @@ fn data_dir_declarada_usa_la_base_existente_y_no_crea_otra() {
         .env("LISTEN_ADDR", "127.0.0.1:0");
     comando.env_remove("APP_ROOT");
 
-    let (estado, todo) = ejecutar_y_terminar(&mut comando, LIMITE_SALIDA);
+    let (estado, todo) = ejecutar_y_terminar(
+        &mut comando,
+        "data_dir_declarada_usa_la_base_existente_y_no_crea_otra",
+        LIMITE_SALIDA,
+    );
 
     assert!(
         !estado.success(),
@@ -746,6 +901,7 @@ fn data_dir_declarada_usa_la_base_existente_y_no_crea_otra() {
 /// camino declarado y otra por el default del perfil.
 #[test]
 fn data_dir_declarada_reutiliza_misma_base_sin_crear_otra() {
+    let _turno = turno_exclusivo();
     let base = paquete("reutiliza-misma");
     let app = base.join("app");
     let data = base.join("data");
@@ -759,11 +915,16 @@ fn data_dir_declarada_reutiliza_misma_base_sin_crear_otra() {
     let addr: SocketAddr = format!("127.0.0.1:{puerto}").parse().expect("addr");
     let mut cmd = comando_servidor(&app, &data, &cwd, puerto);
     cmd.env("HOME", &home).env_remove("XDG_DATA_HOME");
-    let mut servidor = Servidor::lanzar(&mut cmd);
+    let mut servidor = Servidor::lanzar(
+        &mut cmd,
+        "data_dir_declarada_reutiliza_misma_base_sin_crear_otra",
+    );
 
-    assert!(
-        esperar_arranque(&mut servidor, addr, LIMITE_ARRANQUE),
-        "el paquete no arrancó con DATA_DIR declarada"
+    let espera = esperar_arranque(&mut servidor, addr, LIMITE_ARRANQUE);
+    exigir_arranque(
+        &mut servidor,
+        espera,
+        "el paquete no arrancó con DATA_DIR declarada",
     );
 
     let (codigo, catalogo) =
@@ -786,11 +947,16 @@ fn data_dir_declarada_reutiliza_misma_base_sin_crear_otra() {
     let addr: SocketAddr = format!("127.0.0.1:{puerto}").parse().expect("addr");
     let mut cmd = comando_servidor(&app, &data, &cwd, puerto);
     cmd.env("HOME", &home).env_remove("XDG_DATA_HOME");
-    let mut servidor = Servidor::lanzar(&mut cmd);
+    let mut servidor = Servidor::lanzar(
+        &mut cmd,
+        "data_dir_declarada_reutiliza_misma_base_sin_crear_otra",
+    );
 
-    assert!(
-        esperar_arranque(&mut servidor, addr, LIMITE_ARRANQUE),
-        "el paquete no volvió a arrancar sobre el mismo DATA_DIR"
+    let espera = esperar_arranque(&mut servidor, addr, LIMITE_ARRANQUE);
+    exigir_arranque(
+        &mut servidor,
+        espera,
+        "el paquete no volvió a arrancar sobre el mismo DATA_DIR",
     );
 
     let (codigo, progreso) =
@@ -828,6 +994,7 @@ fn data_dir_declarada_reutiliza_misma_base_sin_crear_otra() {
 fn base_heredada_dir_ilegible_no_arranca_vacia() {
     use std::os::unix::fs::PermissionsExt;
 
+    let _turno = turno_exclusivo();
     let base = dir_unico("d03-heredada-ilegible");
     let heredado = base.join("data");
     escribir(
@@ -858,6 +1025,7 @@ fn base_heredada_dir_ilegible_no_arranca_vacia() {
             .env("JWT_SECRET", "x".repeat(48))
             .env("ADMIN_INITIAL_PASSWORD", "d03-password-segura-1234")
             .env("LISTEN_ADDR", "127.0.0.1:0"),
+        "base_heredada_dir_ilegible_no_arranca_vacia",
         LIMITE_SALIDA,
     );
 
@@ -903,7 +1071,7 @@ const IDX_DICCIONARIO: &str = "idx_diccionario_identidad";
 ///
 /// Nada de `output()`: el servidor se queda sirviendo y `output()` bloquea
 /// indefinidamente contra una tubería abierta (ver cabecera de la suite).
-fn arrancar_y_parar(base: &Path) -> String {
+fn arrancar_y_parar(base: &Path, escenario: &'static str) -> String {
     let data = base.join("data");
     let puerto = puerto_libre();
     let addr: SocketAddr = format!("127.0.0.1:{puerto}").parse().expect("addr");
@@ -915,16 +1083,17 @@ fn arrancar_y_parar(base: &Path) -> String {
         .env("DATA_DIR", &data)
         .env("LISTEN_ADDR", format!("127.0.0.1:{puerto}"))
         .env("RUST_LOG", "warn");
-    let mut servidor = Servidor::lanzar(&mut cmd);
+    let mut servidor = Servidor::lanzar(&mut cmd, escenario);
 
-    let listo = esperar_arranque(&mut servidor, addr, LIMITE_ARRANQUE);
+    let espera = esperar_arranque(&mut servidor, addr, LIMITE_ARRANQUE);
     let (out, err) = servidor.matar_y_leer();
     let salida = format!("{out}{err}");
-    assert!(
-        listo,
-        "el arranque sobre {} no llegó a servir /health. salida:\n{salida}",
-        data.display()
-    );
+    if let Err(motivo) = espera {
+        panic!(
+            "el arranque sobre {} no llegó a servir /health: {motivo}. salida:\n{salida}",
+            data.display()
+        );
+    }
     salida
 }
 
@@ -969,13 +1138,14 @@ fn medir_diccionario(base: &Path) -> (i64, Vec<i64>) {
 /// filas ni se reinsertaron con ids nuevos).
 #[test]
 fn diccionario_no_crece_entre_arranques() {
+    let _turno = turno_exclusivo();
     let base = dir_unico("d04-diccionario-conteo");
 
-    arrancar_y_parar(&base);
+    arrancar_y_parar(&base, "diccionario_no_crece_entre_arranques");
     let (total1, ids1) = medir_diccionario(&base);
 
     // Segundo arranque: MISMA base, mismo DATA_DIR.
-    let salida = arrancar_y_parar(&base);
+    let salida = arrancar_y_parar(&base, "diccionario_no_crece_entre_arranques");
     let (total2, ids2) = medir_diccionario(&base);
 
     let grupos_repetidos;
@@ -1030,9 +1200,13 @@ fn diccionario_no_crece_entre_arranques() {
 /// `id` mínimo de cada grupo y deja el índice creado, sin fallar por existir ya.
 #[test]
 fn diccionario_deduplica_al_arrancar_conservando_el_id_minimo() {
+    let _turno = turno_exclusivo();
     let base = dir_unico("d04-diccionario-dedupe");
 
-    arrancar_y_parar(&base);
+    arrancar_y_parar(
+        &base,
+        "diccionario_deduplica_al_arrancar_conservando_el_id_minimo",
+    );
     let (total_limpio, _) = medir_diccionario(&base);
 
     // Reproducir la base heredada: sin el índice único y con filas repetidas
@@ -1066,7 +1240,10 @@ fn diccionario_deduplica_al_arrancar_conservando_el_id_minimo() {
             .expect("leer los mínimos")
     };
 
-    let salida = arrancar_y_parar(&base);
+    let salida = arrancar_y_parar(
+        &base,
+        "diccionario_deduplica_al_arrancar_conservando_el_id_minimo",
+    );
     let (total_reparado, ids) = medir_diccionario(&base);
 
     let indice_presente;
@@ -1131,9 +1308,10 @@ const MARCA_FTS: &str = "marcadorbasura";
 /// pasar su propio `integrity-check`.
 #[test]
 fn diccionario_fts_queda_consistente_tras_deduplicar() {
+    let _turno = turno_exclusivo();
     let base = dir_unico("d04-diccionario-fts");
 
-    arrancar_y_parar(&base);
+    arrancar_y_parar(&base, "diccionario_fts_queda_consistente_tras_deduplicar");
     let (total_limpio, _) = medir_diccionario(&base);
 
     // Base heredada: sin el índice único y con filas repetidas cuya definición
@@ -1175,7 +1353,7 @@ fn diccionario_fts_queda_consistente_tras_deduplicar() {
         );
     }
 
-    let salida = arrancar_y_parar(&base);
+    let salida = arrancar_y_parar(&base, "diccionario_fts_queda_consistente_tras_deduplicar");
     let (total_reparado, _) = medir_diccionario(&base);
 
     let filas_fts;
@@ -1243,9 +1421,13 @@ fn diccionario_fts_queda_consistente_tras_deduplicar() {
 /// es exactamente la razón por la que se rechazó (decisión L6).
 #[test]
 fn diccionario_conserva_las_identidades_legitimas_de_una_misma_palabra() {
+    let _turno = turno_exclusivo();
     let base = dir_unico("d04-diccionario-leer");
 
-    arrancar_y_parar(&base);
+    arrancar_y_parar(
+        &base,
+        "diccionario_conserva_las_identidades_legitimas_de_una_misma_palabra",
+    );
 
     let identidades: Vec<(String, String)> = {
         let conn = abrir_db(&base);

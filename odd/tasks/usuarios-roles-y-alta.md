@@ -300,3 +300,28 @@ su espera de `/health`. En una corrida completa falló `app_root_no_depende_del_
 en solitario pasa (12 s) y una re-corrida completa pasa 13/13 tanto con `--test-threads=1` como en paralelo.
 No es regresión de T19. Corolario honesto: la afirmación «214 tests, 0 fallos» de L15 era más fuerte de lo que
 los datos sostenían; lo correcto es «la suite pasa salvo un test que depende de no correr bajo carga».
+
+**L18.** Cierre de T12, T13 y T20.
+
+**T12:** README del servidor con las rutas de cuentas y profesor, más la suite real (225) y cómo
+correrla desde WSL. `docs/contratos-integracion.md` corregido con nota fechada: la fila «solo los
+administradores se autentican» ya no describe el código; la fila del progreso por texto libre SIGUE
+vigente porque `progreso` no se migró.
+
+**T13:** la causa de los cinco tests rojos en Windows **no era el separador**. En Windows
+`Path::new("/perfil/AppData/Local")` es enraizado pero no absoluto (sin unidad), así que `absolutizar`
+lo empuja contra el CWD y `PathBuf::push` reemplaza todo salvo el prefijo `C:`. Normalizar separadores
+habría hecho pasar los tests comparando cosas distintas. Ahora las dos partes se construyen con
+`PathBuf::join` sobre raíces absolutas reales. Sensibilidad probada mutando el resolutor: 6 tests fallan,
+entre ellos los cinco tocados. La pata de Windows no se pudo ejecutar acá (SAC).
+
+**T20:** la fragilidad de `arranque_sin_config` **no era el `spawn`** (ese síntoma nunca reprodujo): era
+inanición de arranque. El binario siembra el catálogo completo antes de abrir el listener, así que un
+servidor sembrando no acepta conexiones; con 13 tests en paralelo alguno superaba los 60 s de espera y
+fallaba por timeout, no por defecto del producto. Reproducido a voluntad con 5 instancias del target en
+paralelo. Arreglo: cota de concurrencia (un servidor a la vez, igual que `--test-threads=1`, que nunca
+falló) más mensajes de fallo que nombran escenario, error del sistema, programa, CWD del hijo y evidencia
+de la espera. **No demostrado imposible:** un proceso externo puede robar el puerto entre la búsqueda y
+el bind, y bajo carga extrema un arranque todavía puede pasarse; ahora se ve por qué.
+
+**Cierre:** suite completa 225/225 con el árbol quieto (73 lib + 136 bin + 13 arranque + 3 integración).

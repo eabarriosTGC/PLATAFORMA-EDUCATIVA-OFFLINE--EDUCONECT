@@ -330,15 +330,16 @@ var EduconectPerfil = (function () {
   return { refrescar: refrescar, aplicarSesion: aplicarSesion };
 })();
 
-/* ── Login y sesión del alumno (S14) ───────────────────────────────────
+/* ── Login y sesión del alumno (S14, R3-001) ──────────────────────────────
    El modal "¿Quién está aprendiendo?" deja de pedir un nombre a mano: ahora
    entra con usuario y contraseña, o crea la cuenta. El token queda en
    `sessionStorage` (ver js/api.js) y la identidad que muestra la pantalla sale
    de la respuesta del login.
 
-   `js/dashboard.js` escucha `submit` en este mismo formulario y tomaba el texto
-   escrito como identidad; el listener de captura de abajo lo intercepta para
-   que la identidad sólo pueda venir de la sesión. */
+   Este archivo es el ÚNICO dueño de `#student-profile-form`: el handler que
+   `js/dashboard.js` registraba aquí tomaba el texto escrito como identidad y ya
+   no existe (el formulario dejó de ser «cambiar el nombre» cuando pasó a ser
+   login/registro). */
 var EduconectLogin = (function () {
   var ocupado = false;
 
@@ -350,6 +351,20 @@ var EduconectLogin = (function () {
     if (!caja) return;
     caja.textContent = mensaje || '';
     caja.style.display = mensaje ? 'block' : 'none';
+  }
+
+  /**
+   * R3-001: cuando el navegador no deja guardar la sesión, la página sigue
+   * funcionando (el token está en memoria) pero al recargar hay que entrar otra
+   * vez. Se dice así, sin adornos, y nunca se presenta como sesión guardada.
+   */
+  function mostrarAvisoSesion(sinPersistencia) {
+    var aviso = q('sesion-aviso');
+    if (!aviso) return;
+    aviso.textContent = sinPersistencia
+      ? 'Entraste, pero este navegador no permite guardar la sesión: si recargas la página tendrás que entrar de nuevo.'
+      : '';
+    aviso.hidden = !sinPersistencia;
   }
 
   function actualizarSaludo() {
@@ -423,7 +438,9 @@ var EduconectLogin = (function () {
   }
 
   function aplicarSesion(respuesta) {
-    guardarSesionEstudiante(respuesta);
+    var guardada = guardarSesionEstudiante(respuesta);
+    // R3-001: si el storage falló, la sesión vive solo en esta página.
+    mostrarAvisoSesion(!!guardada && guardada.almacenada === false);
     // S14: el nombre visible es el que devolvió el servidor.
     AppState.usuario = respuesta.nombre || respuesta.usuario || '';
     AppState.cuenta = respuesta.usuario || '';
@@ -441,6 +458,18 @@ var EduconectLogin = (function () {
     });
     var idioma = q('student-registro-idioma');
     if (idioma) idioma.value = '';
+  }
+
+  /**
+   * R3-002: el usuario y la contraseña escritos tampoco sobreviven al cierre de
+   * sesión. La tablet es compartida: el siguiente alumno abre el formulario
+   * vacío, no con el usuario del anterior (y nunca con su contraseña).
+   */
+  function limpiarIdentidad() {
+    ['student-login-usuario', 'student-login-password'].forEach(function (id) {
+      var campo = q(id);
+      if (campo) campo.value = '';
+    });
   }
 
   function entrar(boton) {
@@ -527,6 +556,8 @@ var EduconectLogin = (function () {
     AppState.progreso = [];
     actualizarSaludo();
     limpiarRegistro();
+    limpiarIdentidad();
+    mostrarAvisoSesion(false);
     if (typeof EduconectPerfil !== 'undefined') EduconectPerfil.refrescar();
     notifyState();
     abrir('', 'login');
@@ -551,14 +582,13 @@ var EduconectLogin = (function () {
     var form = q('student-profile-form');
     if (!form) return;
 
-    // Corta el `submit` heredado de js/dashboard.js antes de que escriba la
-    // identidad a mano (S14). También cubre el Enter que envía el formulario.
-    document.addEventListener('submit', function (evento) {
-      if (evento.target !== form) return;
+    // Único dueño del formulario: el `submit` (la vía del botón y la del Enter)
+    // se atiende aquí. Antes había dos capas —este handler y el de
+    // js/dashboard.js— y una tenía que neutralizar a la otra.
+    form.addEventListener('submit', function (evento) {
       evento.preventDefault();
-      evento.stopPropagation();
       enviar();
-    }, true);
+    });
 
     ['login', 'registro'].forEach(function (cual) {
       var tab = q('student-tab-' + cual);
@@ -573,6 +603,9 @@ var EduconectLogin = (function () {
 
     var boton = q('student-profile-submit');
     if (boton) boton.addEventListener('click', enviar);
+
+    var cerrarBtn = q('student-profile-cancel');
+    if (cerrarBtn) cerrarBtn.addEventListener('click', cerrarModal);
 
     var salirBtn = q('student-profile-logout');
     if (salirBtn) salirBtn.addEventListener('click', salir);
@@ -590,6 +623,11 @@ var EduconectLogin = (function () {
 
     mostrarPestana('login');
     actualizarSaludo();
+
+    // Sin sesión abierta se ofrece entrar al arrancar. No es un candado: el
+    // contenido se lee sin cuenta y «Cancelar» cierra el modal; solo guardar un
+    // intento exige sesión (S13, S14).
+    if (!leerSesionEstudiante()) abrir('', 'login');
   }
 
   if (document.readyState === 'loading') {

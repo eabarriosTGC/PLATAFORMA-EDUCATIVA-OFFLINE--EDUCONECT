@@ -41,29 +41,46 @@ function buscarAPI(query) {
   return fetchJSON('/api/buscar?q=' + encodeURIComponent(query) + '&limite=8');
 }
 
-/* ── Sesión del estudiante (S14) ────────────────────────────────────────
+/* ── Sesión del estudiante (S14, R3-001) ────────────────────────────────
    La tablet del aula es compartida: el token vive en `sessionStorage`, así
    que al cerrar la pestaña la sesión muere. `localStorage` guarda solo el
    nombre visible como pista para prellenar el formulario: nunca decide
-   quién es el alumno ni se usa como identidad. */
+   quién es el alumno ni se usa como identidad.
+
+   R3-001: hay navegadores que no dejan escribir `sessionStorage` (modo
+   privado, cookies de terceros, cuota llena). Cuando eso pasa la sesión
+   vive en memoria mientras la página siga abierta, para que entrar sirva
+   de algo en la pantalla actual; el token nunca se escribe en
+   `localStorage`, nunca se muestra y quien entró tiene que saber que al
+   recargar tendrá que entrar otra vez. */
 var SESION_TOKEN_KEY = 'educonect_estudiante_token';
 var SESION_NOMBRE_KEY = 'educonect_estudiante_nombre';
 var SESION_USUARIO_KEY = 'educonect_estudiante_usuario';
 var AVISO_CLAVE_KEY = 'educonect_estudiante_debe_cambiar';
 var PISTA_NOMBRE_KEY = 'educonect_estudiante';
 
+/** Copia en memoria de la sesión cuando el navegador bloquea el storage. */
+var sesionEnMemoria = null;
+
 function leerSesionEstudiante() {
   try {
     var token = sessionStorage.getItem(SESION_TOKEN_KEY);
-    if (!token) return null;
+    if (token) {
+      return {
+        token: token,
+        nombre: sessionStorage.getItem(SESION_NOMBRE_KEY) || '',
+        usuario: sessionStorage.getItem(SESION_USUARIO_KEY) || ''
+      };
+    }
+  } catch (e) { /* storage bloqueado: se usa la copia en memoria */ }
+  if (sesionEnMemoria) {
     return {
-      token: token,
-      nombre: sessionStorage.getItem(SESION_NOMBRE_KEY) || '',
-      usuario: sessionStorage.getItem(SESION_USUARIO_KEY) || ''
+      token: sesionEnMemoria.token,
+      nombre: sesionEnMemoria.nombre,
+      usuario: sesionEnMemoria.usuario
     };
-  } catch (e) {
-    return null;
   }
+  return null;
 }
 
 function tokenEstudiante() {
@@ -71,6 +88,14 @@ function tokenEstudiante() {
   return sesion ? sesion.token : '';
 }
 
+/**
+ * Abre la sesión en el cliente.
+ *
+ * Devuelve `{token, nombre, usuario, almacenada}`. `almacenada: false` es la
+ * única señal honesta de que la sesión NO sobrevive a recargar la página:
+ * quien la reciba tiene que decirlo en pantalla y nunca dar por guardada una
+ * sesión que solo vive en memoria.
+ */
 function guardarSesionEstudiante(respuesta) {
   if (!respuesta || !respuesta.token) return null;
   var sesion = {
@@ -78,18 +103,22 @@ function guardarSesionEstudiante(respuesta) {
     nombre: respuesta.nombre || respuesta.usuario || '',
     usuario: respuesta.usuario || ''
   };
+  // R3-001: la copia en memoria se guarda siempre; el storage puede fallar.
+  sesionEnMemoria = sesion;
+  var almacenada = false;
   try {
     sessionStorage.setItem(SESION_TOKEN_KEY, sesion.token);
     sessionStorage.setItem(SESION_NOMBRE_KEY, sesion.nombre);
     sessionStorage.setItem(SESION_USUARIO_KEY, sesion.usuario);
-  } catch (e) { /* modo privado sin storage: la sesión dura lo que la página */ }
+    almacenada = true;
+  } catch (e) { /* sin storage: la sesión dura lo que la página */ }
   try {
     // Solo pista de prellenado, no identidad.
     localStorage.setItem(PISTA_NOMBRE_KEY, sesion.nombre);
   } catch (e) { /* sin storage: no hay pista */ }
   // S12: el servidor avisa si la contraseña vigente es de emergencia.
   guardarAvisoCredencial(respuesta.debe_cambiar_password === true);
-  return sesion;
+  return { token: sesion.token, nombre: sesion.nombre, usuario: sesion.usuario, almacenada: almacenada };
 }
 
 /**
@@ -111,13 +140,22 @@ function leerAvisoCredencial() {
   }
 }
 
+/**
+ * Cierra la sesión y borra las pistas de identidad (R3-002): en una tablet
+ * compartida el siguiente alumno no puede encontrar el usuario del anterior
+ * escrito en el formulario de entrada.
+ */
 function cerrarSesionEstudiante() {
+  sesionEnMemoria = null;
   try {
     sessionStorage.removeItem(SESION_TOKEN_KEY);
     sessionStorage.removeItem(SESION_NOMBRE_KEY);
     sessionStorage.removeItem(SESION_USUARIO_KEY);
     sessionStorage.removeItem(AVISO_CLAVE_KEY);
-  } catch (e) { /* nada que limpiar */ }
+  } catch (e) { /* storage bloqueado: no había nada que limpiar */ }
+  try {
+    localStorage.removeItem(PISTA_NOMBRE_KEY);
+  } catch (e) { /* sin storage: no hay pista */ }
 }
 
 /** Petición JSON que conserva el mensaje de error del servidor y su estado. */

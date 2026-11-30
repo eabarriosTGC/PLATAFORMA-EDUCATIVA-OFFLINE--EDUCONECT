@@ -1148,6 +1148,34 @@ body {
   color: var(--text);
   font-weight: 600;
 }
+/* R3-003: intento calificado que el servidor NO guardó. Se ve distinto del
+   resultado normal porque no es evidencia de nada: el número se muestra, pero
+   arriba dice por qué no quedó registrado. */
+.quiz-result-sin-registro {
+  border: 1px solid #cf594b;
+  background: #fff3f1;
+  border-radius: 12px;
+  margin-top: 16px;
+  padding: 22px 18px;
+}
+.quiz-sin-registro-aviso {
+  margin: 0 0 12px;
+  color: var(--text);
+  font-size: .88rem;
+  font-weight: 600;
+}
+/* Aviso de sesión no persistente (R3-001). */
+.sesion-aviso {
+  margin: 12px 16px 0;
+  border: 1px solid #cf594b;
+  background: #fff3f1;
+  border-radius: 12px;
+  padding: 12px 14px;
+  color: var(--text);
+  font-size: .85rem;
+  font-weight: 600;
+}
+.sesion-aviso[hidden] { display: none !important; }
 
 /* ── Mi perfil del alumno (T7, S8/S10/S12) ── */
 #perfil-sin-sesion[hidden],

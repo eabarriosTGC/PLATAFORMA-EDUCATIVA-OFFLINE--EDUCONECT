@@ -4,7 +4,6 @@
   var sidebar = null;
   var hamburgerBtn = null;
   var sidebarOverlay = null;
-  var greetingText = null;
   var rolCheckbox = null;
   var rolLabel = null;
 
@@ -31,7 +30,6 @@
     sidebar = document.getElementById('sidebar');
     hamburgerBtn = document.getElementById('hamburger-btn');
     sidebarOverlay = document.getElementById('sidebar-overlay');
-    greetingText = document.getElementById('greeting-text');
     rolCheckbox = document.getElementById('rol-checkbox');
     rolLabel = document.getElementById('rol-label');
 
@@ -105,7 +103,9 @@
       });
     }
 
-    configurarPerfilEstudiante();
+    // El modal de identidad (`#student-profile-form`) es ahora el login/registro
+    // del alumno y lo atiende solo js/state.js. Aquí ya no se registra nada
+    // sobre él: era la segunda capa que peleaba por el mismo `submit`.
 
     // Biblioteca filters
     if (bibliotecaFilters) {
@@ -160,57 +160,6 @@
     if (!sidebar) return;
     sidebar.classList.remove('open');
     if (sidebarOverlay) sidebarOverlay.classList.remove('visible');
-  }
-
-  function updateGreeting() {
-    if (!greetingText) return;
-    greetingText.textContent = AppState.usuario ? '¡Hola, ' + AppState.usuario + '!' : '¡Hola, Estudiante!';
-  }
-
-  function configurarPerfilEstudiante() {
-    var modal = document.getElementById('student-profile-modal');
-    var form = document.getElementById('student-profile-form');
-    var input = document.getElementById('student-profile-name');
-    var cancel = document.getElementById('student-profile-cancel');
-    var open = document.getElementById('student-profile-btn');
-    var error = document.getElementById('student-profile-error');
-    if (!modal || !form || !input) return;
-
-    function mostrar() {
-      input.value = AppState.usuario || '';
-      error.style.display = 'none';
-      cancel.style.display = AppState.usuario ? '' : 'none';
-      modal.classList.add('visible');
-      setTimeout(function() { input.focus(); }, 0);
-    }
-    function cerrar() { if (AppState.usuario) modal.classList.remove('visible'); }
-    if (open) open.addEventListener('click', mostrar);
-    cancel.addEventListener('click', cerrar);
-    form.addEventListener('submit', function(e) {
-      e.preventDefault();
-      var nombre = input.value.trim().replace(/\s+/g, ' ');
-      if (nombre.length < 2) {
-        error.textContent = 'Escribe un nombre de al menos 2 caracteres.';
-        error.style.display = 'block';
-        return;
-      }
-      var cambio = AppState.usuario !== nombre;
-      AppState.usuario = nombre;
-      localStorage.setItem('educonect_estudiante', nombre);
-      modal.classList.remove('visible');
-      updateGreeting();
-      if (cambio) {
-        getProgreso(AppState.usuario).then(function(data) {
-          AppState.progreso = data || [];
-          notifyState();
-        }).catch(function() {
-          AppState.progreso = [];
-          notifyState();
-        });
-      }
-    });
-    updateGreeting();
-    if (!AppState.usuario) mostrar();
   }
 
   function loadAllData() {

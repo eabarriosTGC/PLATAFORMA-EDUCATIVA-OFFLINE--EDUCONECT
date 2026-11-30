@@ -57,6 +57,12 @@ pub struct LoginResponse {
     pub expira_en: i64,
     pub rol: String,
     pub nombre: String,
+    /// `true` cuando la contraseña vigente la estableció un tercero (docente o
+    /// admin) y el alumno debe cambiarla al entrar (S11, S12).
+    ///
+    /// Aditivo: los frontends que ya existen lo ignoran, y en el login del
+    /// admin del dispositivo siempre es `false`.
+    pub debe_cambiar_password: bool,
 }
 
 /// Claims del JWT (contenido del token)
@@ -160,6 +166,79 @@ pub struct NuevoUsuario {
     pub grado: Option<String>,
     #[serde(default)]
     pub idioma: Option<String>,
+}
+
+/// Payload de `PUT /api/usuarios/me` (S8, S9): el perfil propio, todo opcional.
+///
+/// `usuario` **no** está en el modelo: la credencial es inmutable para todos
+/// (cambiarla es cambiar de persona y los intentos pasados dejarían de
+/// corresponder a quien los hizo). Si viaja en el cuerpo, serde lo descarta sin
+/// error, que es lo que pide el contrato.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ActualizarPerfil {
+    #[serde(default)]
+    pub nombre: Option<String>,
+    /// Solo estudiantes (S8). En un docente es 422: un docente no cursa grado.
+    #[serde(default)]
+    pub grado: Option<String>,
+    /// Solo estudiantes (S8).
+    #[serde(default)]
+    pub idioma: Option<String>,
+}
+
+/// Payload de `PUT /api/usuarios/me/credencial` (S10).
+///
+/// `actual` se exige siempre: una sesión abierta en una tablet compartida no
+/// alcanza para apropiarse de la cuenta.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CambiarCredencial {
+    pub actual: String,
+    pub nueva: String,
+}
+
+/// Payload de las dos reasignaciones ajenas: el reset del admin (S10) y la
+/// contraseña de emergencia del docente (S11).
+///
+/// Ninguna de las dos lleva la contraseña actual: quien la olvidó no la tiene, y
+/// el docente no debe conocer la del alumno.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NuevaCredencial {
+    pub nueva: String,
+}
+
+/// Perfil propio (`GET /api/usuarios/me`), con la marca de emergencia (S12).
+///
+/// Forma propia y fija: la pantalla del alumno necesita lo vigente de `grado` e
+/// `idioma` (para no arrancar el formulario vacío) y la marca de emergencia, y
+/// no necesita `creado_en`. Nunca incluye `credencial_hash`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PerfilUsuario {
+    pub id: i64,
+    pub usuario: String,
+    pub nombre: String,
+    pub grado: Option<String>,
+    pub idioma: Option<String>,
+    pub rol: Rol,
+    pub estado: String,
+    /// `0` = clave elegida por el alumno; `1` = la puso un tercero (S11, S12).
+    pub credencial_emergencia: i64,
+}
+
+/// Fila del listado de estudiantes para el docente (`GET /api/profesor/usuarios`, S11).
+///
+/// Es una forma propia y fija, no `Usuario`: la pantalla del docente necesita
+/// `usuario` (para distinguir dos «Juan Pérez») y la marca de emergencia, y no
+/// necesita nada más. Nunca incluye `credencial_hash`.
+#[derive(Debug, Clone, Serialize)]
+pub struct EstudianteListado {
+    pub id: i64,
+    pub usuario: String,
+    pub nombre: String,
+    pub grado: Option<String>,
+    pub idioma: Option<String>,
+    pub estado: String,
+    /// `0` = clave elegida por el alumno; `1` = la puso un tercero (S11, S12).
+    pub credencial_emergencia: i64,
 }
 
 /// Administrador almacenado en BD

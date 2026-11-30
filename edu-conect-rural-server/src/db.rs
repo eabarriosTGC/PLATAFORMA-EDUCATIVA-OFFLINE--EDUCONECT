@@ -3,7 +3,8 @@ use std::str::FromStr;
 use thiserror::Error;
 
 use crate::models::{
-    AdminUsuario, ArchivoResponse, Curso, NuevoProgreso, NuevoUsuario, Progreso, Rol, Usuario,
+    ActualizarPerfil, AdminUsuario, ArchivoResponse, Curso, EstudianteListado, NuevoProgreso,
+    NuevoUsuario, PerfilUsuario, Progreso, Rol, Usuario,
 };
 use serde::Serialize;
 
@@ -48,6 +49,33 @@ pub struct ParticipanteQuiz {
     pub intentos: i64,
     pub mejor_porcentaje: f64,
     pub ultimo_enviado_en: String,
+}
+
+/// Cuenta recién autenticada, con lo que el login necesita avisar (S12).
+///
+/// El aviso viaja aparte de `Usuario` a propósito: el modelo público no gana
+/// campos que sólo una pantalla usa, y la lista de estudiantes tiene su propia
+/// forma fija.
+#[derive(Debug, Clone)]
+pub struct CuentaAutenticada {
+    pub usuario: Usuario,
+    /// `true` mientras la credencial vigente la estableció un tercero (docente o
+    /// admin): el alumno debe cambiarla al entrar (S11, S12).
+    pub debe_cambiar_password: bool,
+}
+
+/// Resultado de un cambio de credencial propio (S10).
+///
+/// La contraseña actual incorrecta **no** es un fallo del sistema: es un
+/// intento rechazado que no escribe nada, así que se devuelve como valor y no
+/// como error, para que la capa HTTP lo traduzca a 401 sin confundirlo con un
+/// 422 de validación.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CambioCredencial {
+    /// El hash se reemplazó y `credencial_emergencia` quedó en 0.
+    Hecho,
+    /// La contraseña actual no coincide: no se escribió nada.
+    ActualIncorrecta,
 }
 
 /// Errores tipificados de la capa de base de datos.
@@ -535,15 +563,7 @@ impl Database {
     /// El SELECT que lo alimenta nunca pide `credencial_hash`: el hash no sale
     /// de la capa de datos.
     fn fila_a_usuario(row: &rusqlite::Row<'_>) -> rusqlite::Result<Usuario> {
-        let rol_texto: String = row.get(5)?;
-        let rol = Rol::from_str(&rol_texto).map_err(|e| {
-            // El CHECK de la tabla impide llegar aquí; si llega, es corrupción.
-            rusqlite::Error::FromSqlConversionFailure(
-                5,
-                rusqlite::types::Type::Text,
-                Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-            )
-        })?;
+        let rol = Self::rol_de_texto(row.get(5)?, 5)?;
         Ok(Usuario {
             id: row.get(0)?,
             usuario: row.get(1)?,
@@ -556,6 +576,21 @@ impl Database {
         })
     }
 
+    /// Rol a partir del texto de la columna.
+    ///
+    /// El `CHECK` de la tabla impide un valor fuera de los tres roles; si llega
+    /// uno, es corrupción y se convierte en un error de conversión, no en un
+    /// pánico.
+    fn rol_de_texto(texto: String, indice: usize) -> rusqlite::Result<Rol> {
+        Rol::from_str(&texto).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                indice,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            )
+        })
+    }
+
     /// Normaliza un campo de texto opcional: trim y vacío → NULL.
     fn limpiar_opcional(valor: &Option<String>) -> Option<String> {
         valor
@@ -563,6 +598,93 @@ impl Database {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(|v| v.to_string())
+    }
+
+    /// Regla única del nombre visible: con contenido y hasta 80 caracteres.
+    ///
+    /// La comparten el alta y la edición del perfil propio, para que un nombre
+    /// que el alta acepta no sea rechazado después (ni al revés).
+    fn validar_nombre(nombre: &str) -> Result<String, DbError> {
+        let nombre = nombre.trim().to_string();
+        if nombre.is_empty() || nombre.chars().count() > 80 {
+            return Err(DbError::Validacion(
+                "El nombre debe tener entre 1 y 80 caracteres".into(),
+            ));
+        }
+        Ok(nombre)
+    }
+
+    /// Regla única de la contraseña de una cuenta (S3): al menos 4 caracteres.
+    ///
+    /// La comparten el alta, el cambio propio (S10) y las dos reasignaciones
+    /// ajenas (S10, S11): una contraseña de emergencia no puede ser más débil
+    /// que la que el alumno eligió.
+    fn validar_password(password: &str) -> Result<(), DbError> {
+        if password.chars().count() < 4 {
+            return Err(DbError::Validacion(
+                "La contraseña debe tener al menos 4 caracteres".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Deriva el hash bcrypt de una contraseña ya validada.
+    ///
+    /// Mismo algoritmo que `admin_usuarios`. Coste 10 en vez del 12 del
+    /// arranque: esto lo usan niños en un aula, no un despliegue.
+    fn hashear_password(password: &str) -> Result<String, DbError> {
+        bcrypt::hash(password, 10)
+            .map_err(|e| DbError::Validacion(format!("No se pudo proteger la contraseña: {e}")))
+    }
+
+    /// Lee una fila de `usuarios` por id con el SELECT público (sin el hash).
+    fn leer_usuario(conn: &Connection, id: i64) -> Result<Usuario, DbError> {
+        conn.query_row(
+            "SELECT id, usuario, nombre, grado, idioma, rol, estado, creado_en \
+             FROM usuarios WHERE id = ?1",
+            params![id],
+            Self::fila_a_usuario,
+        )
+        .map_err(DbError::Sqlite)
+    }
+
+    /// Rol de una cuenta por id. `None` si el id no existe.
+    fn rol_de_usuario_id(&self, id: i64) -> Result<Option<String>, DbError> {
+        let conn = self.conn()?;
+        match conn.query_row("SELECT rol FROM usuarios WHERE id = ?1", params![id], |r| {
+            r.get::<_, String>(0)
+        }) {
+            Ok(rol) => Ok(Some(rol)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(DbError::Sqlite(e)),
+        }
+    }
+
+    /// Única escritura de `credencial_hash` de una cuenta.
+    ///
+    /// Concentra las tres invariantes de toda reasignación de contraseña, para
+    /// que ninguna ruta pueda olvidar una: el hash nuevo es verificable, la
+    /// marca de emergencia queda como la fija el llamante y la auditoría
+    /// (`credencial_actualizada_en` / `_por`) se escribe siempre. El actor sólo
+    /// es `None` cuando quien reasigna es el admin del dispositivo, que no tiene
+    /// fila en `usuarios` (mismo criterio que `creado_por`).
+    fn escribir_credencial(
+        &self,
+        id: i64,
+        nueva: &str,
+        actor: Option<i64>,
+        emergencia: bool,
+    ) -> Result<(), DbError> {
+        Self::validar_password(nueva)?;
+        let hash = Self::hashear_password(nueva)?;
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE usuarios SET credencial_hash = ?1, credencial_emergencia = ?2, \
+             credencial_actualizada_en = datetime('now'), credencial_actualizada_por = ?3 \
+             WHERE id = ?4",
+            params![hash, emergencia as i64, actor, id],
+        )?;
+        Ok(())
     }
 
     /// Crea una cuenta con el rol que fija la ruta (S1 admin→docente, S2
@@ -579,17 +701,8 @@ impl Database {
         creado_por: Option<i64>,
     ) -> Result<Usuario, DbError> {
         let usuario = Self::normalizar_usuario(&nuevo.usuario)?;
-        let nombre = nuevo.nombre.trim().to_string();
-        if nombre.is_empty() || nombre.chars().count() > 80 {
-            return Err(DbError::Validacion(
-                "El nombre debe tener entre 1 y 80 caracteres".into(),
-            ));
-        }
-        if nuevo.password.chars().count() < 4 {
-            return Err(DbError::Validacion(
-                "La contraseña debe tener al menos 4 caracteres".into(),
-            ));
-        }
+        let nombre = Self::validar_nombre(&nuevo.nombre)?;
+        Self::validar_password(&nuevo.password)?;
 
         // Un docente o un admin no cursa grado ni declara lengua de trabajo:
         // se ignoran aunque vengan en el cuerpo (el rol manda, S6).
@@ -602,10 +715,9 @@ impl Database {
             (None, None)
         };
 
-        // Mismo algoritmo que `admin_usuarios`. Coste 10 en vez del 12 del
-        // arranque: esto lo usan niños en un aula, no un despliegue.
-        let hash = bcrypt::hash(&nuevo.password, 10)
-            .map_err(|e| DbError::Validacion(format!("No se pudo proteger la contraseña: {e}")))?;
+        // Mismo algoritmo que `admin_usuarios`, en un solo sitio para todas las
+        // escrituras de credencial (`hashear_password`).
+        let hash = Self::hashear_password(&nuevo.password)?;
 
         let conn = self.conn()?;
         conn.execute(
@@ -625,13 +737,7 @@ impl Database {
         })?;
 
         let id = conn.last_insert_rowid();
-        conn.query_row(
-            "SELECT id, usuario, nombre, grado, idioma, rol, estado, creado_en \
-             FROM usuarios WHERE id = ?1",
-            params![id],
-            Self::fila_a_usuario,
-        )
-        .map_err(DbError::Sqlite)
+        Self::leer_usuario(&conn, id)
     }
 
     /// Autentica a un docente o estudiante contra `usuarios` (S3).
@@ -640,7 +746,14 @@ impl Database {
     /// mensaje: el login no puede decir qué parte falló. La cuenta inactiva se
     /// anuncia solo después de verificar la contraseña, para no revelar qué
     /// usuarios existen.
-    pub fn autenticar_usuario(&self, usuario: &str, password: &str) -> Result<Usuario, DbError> {
+    ///
+    /// Devuelve también si la credencial vigente es de emergencia (S12): el
+    /// login la convierte en `debe_cambiar_password`.
+    pub fn autenticar_usuario(
+        &self,
+        usuario: &str,
+        password: &str,
+    ) -> Result<CuentaAutenticada, DbError> {
         const CREDENCIAL_INVALIDA: &str = "Usuario o contraseña incorrectos";
 
         let buscado = usuario.trim().to_lowercase();
@@ -650,8 +763,8 @@ impl Database {
 
         let conn = self.conn()?;
         let fila = conn.query_row(
-            "SELECT id, usuario, nombre, grado, idioma, rol, credencial_hash, estado, creado_en \
-             FROM usuarios WHERE usuario = ?1",
+            "SELECT id, usuario, nombre, grado, idioma, rol, credencial_hash, estado, creado_en, \
+             credencial_emergencia FROM usuarios WHERE usuario = ?1",
             params![buscado],
             |row| {
                 Ok((
@@ -664,10 +777,11 @@ impl Database {
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
                     row.get::<_, String>(8)?,
+                    row.get::<_, i64>(9)?,
                 ))
             },
         );
-        let (id, usuario_guardado, nombre, grado, idioma, rol_texto, hash, estado, creado_en) =
+        let (id, usuario_guardado, nombre, grado, idioma, rol_texto, hash, estado, creado_en, emergencia) =
             match fila {
                 Ok(fila) => fila,
                 Err(rusqlite::Error::QueryReturnedNoRows) => {
@@ -688,15 +802,18 @@ impl Database {
 
         let rol = Rol::from_str(&rol_texto)
             .map_err(|e| DbError::Validacion(format!("Rol inválido en la cuenta: {e}")))?;
-        Ok(Usuario {
-            id,
-            usuario: usuario_guardado,
-            nombre,
-            grado,
-            idioma,
-            rol,
-            estado,
-            creado_en,
+        Ok(CuentaAutenticada {
+            usuario: Usuario {
+                id,
+                usuario: usuario_guardado,
+                nombre,
+                grado,
+                idioma,
+                rol,
+                estado,
+                creado_en,
+            },
+            debe_cambiar_password: emergencia != 0,
         })
     }
 
@@ -720,6 +837,240 @@ impl Database {
     /// devuelve `None` para que `creado_por` quede NULL en vez de inventar un id.
     pub fn id_usuario(&self, usuario: &str) -> Result<Option<i64>, DbError> {
         Ok(self.id_y_rol_usuario(usuario)?.map(|(id, _)| id))
+    }
+
+    /// Fila propia con la marca de emergencia, para `GET /api/usuarios/me` (S8, S12).
+    ///
+    /// `None` cuando el token no tiene fila en `usuarios`: el admin del
+    /// dispositivo. Esa sesión no tiene perfil que leer, y la capa HTTP lo dice
+    /// con un 400 explícito (nunca un 401, que se leería como sesión vencida).
+    pub fn perfil_propio(&self, usuario: &str) -> Result<Option<PerfilUsuario>, DbError> {
+        let conn = self.conn()?;
+        match conn.query_row(
+            "SELECT id, usuario, nombre, grado, idioma, rol, estado, credencial_emergencia \
+             FROM usuarios WHERE usuario = ?1",
+            params![usuario.trim().to_lowercase()],
+            |row| {
+                Ok(PerfilUsuario {
+                    id: row.get(0)?,
+                    usuario: row.get(1)?,
+                    nombre: row.get(2)?,
+                    grado: row.get(3)?,
+                    idioma: row.get(4)?,
+                    rol: Self::rol_de_texto(row.get(5)?, 5)?,
+                    estado: row.get(6)?,
+                    credencial_emergencia: row.get(7)?,
+                })
+            },
+        ) {
+            Ok(perfil) => Ok(Some(perfil)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(DbError::Sqlite(e)),
+        }
+    }
+
+    /// Edita el perfil propio (`PUT /api/usuarios/me`): nombre para todos,
+    /// `grado` e `idioma` sólo para estudiantes (S8, S9).
+    ///
+    /// `usuario` no aparece aquí a propósito: es inmutable para todos, incluido
+    /// el admin, porque cambiarlo es cambiar de persona. Un docente que manda
+    /// `grado` o `idioma` es un error de formulario (422), no algo que se
+    /// ignore en silencio: el docente no tiene esos campos (S7).
+    ///
+    /// El UPDATE es una sola sentencia con `CASE`: no hay lectura-modificación
+    /// -escritura, así que un campo que no viene en el cuerpo **no** se pisa.
+    pub fn actualizar_perfil(
+        &self,
+        usuario: &str,
+        cambios: &ActualizarPerfil,
+    ) -> Result<Usuario, DbError> {
+        let (id, rol) = self.id_y_rol_usuario(usuario)?.ok_or_else(|| {
+            DbError::NoEncontrado(
+                "Esta sesión no tiene una cuenta de usuario que editar".into(),
+            )
+        })?;
+
+        let es_estudiante = rol == "estudiante";
+        if !es_estudiante && (cambios.grado.is_some() || cambios.idioma.is_some()) {
+            return Err(DbError::Validacion(if rol == "docente" {
+                "Un docente no cursa grado".into()
+            } else {
+                "El rol de esta cuenta no cursa grado".into()
+            }));
+        }
+
+        let nombre = match &cambios.nombre {
+            Some(nombre) => Some(Self::validar_nombre(nombre)?),
+            None => None,
+        };
+        let grado = (
+            es_estudiante && cambios.grado.is_some(),
+            Self::limpiar_opcional(&cambios.grado),
+        );
+        let idioma = (
+            es_estudiante && cambios.idioma.is_some(),
+            Self::limpiar_opcional(&cambios.idioma),
+        );
+
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE usuarios SET \
+               nombre = COALESCE(?2, nombre), \
+               grado  = CASE WHEN ?3 = 1 THEN ?5 ELSE grado  END, \
+               idioma = CASE WHEN ?4 = 1 THEN ?6 ELSE idioma END \
+             WHERE id = ?1",
+            params![
+                id,
+                nombre,
+                grado.0 as i64,
+                idioma.0 as i64,
+                grado.1,
+                idioma.1
+            ],
+        )?;
+        Self::leer_usuario(&conn, id)
+    }
+
+    /// Cambia la credencial propia verificando la actual (`PUT
+    /// /api/usuarios/me/credencial`, S10).
+    ///
+    /// Sin la contraseña actual, una sesión abierta en una tablet compartida
+    /// bastaría para quedarse con la cuenta para siempre. La comprobación **no**
+    /// toca ningún limitador de login: verificar la clave dentro de una sesión
+    /// ya abierta no es un intento de entrada, y no debe bloquear la cuenta.
+    ///
+    /// El cambio apaga `credencial_emergencia` (S12): la clave vuelve a ser sólo
+    /// del alumno, y se audita a sí mismo.
+    pub fn cambiar_credencial_propia(
+        &self,
+        usuario: &str,
+        actual: &str,
+        nueva: &str,
+    ) -> Result<CambioCredencial, DbError> {
+        let (id, _rol) = self.id_y_rol_usuario(usuario)?.ok_or_else(|| {
+            DbError::NoEncontrado(
+                "Esta sesión no tiene una cuenta de usuario que editar".into(),
+            )
+        })?;
+
+        // La regla de la nueva se valida antes de leer el hash: un cuerpo
+        // inválido no gasta una verificación bcrypt ni una escritura.
+        Self::validar_password(nueva)?;
+
+        let hash: String = {
+            let conn = self.conn()?;
+            conn.query_row(
+                "SELECT credencial_hash FROM usuarios WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )?
+        };
+
+        if !bcrypt::verify(actual, &hash).unwrap_or(false) {
+            return Ok(CambioCredencial::ActualIncorrecta);
+        }
+
+        self.escribir_credencial(id, nueva, Some(id), false)?;
+        Ok(CambioCredencial::Hecho)
+    }
+
+    /// Reasigna la contraseña de cualquier cuenta (S10: el admin ayuda a quien la
+    /// olvidó).
+    ///
+    /// Deja `credencial_emergencia = 1`: quien la reasigna conoce la clave nueva,
+    /// así que el dueño tiene que cambiarla al entrar (S12). `actor` es la fila
+    /// del admin que la reasigna, o `None` para el admin del dispositivo, que no
+    /// tiene fila en `usuarios`.
+    pub fn reasignar_credencial(
+        &self,
+        id: i64,
+        nueva: &str,
+        actor: Option<i64>,
+    ) -> Result<(), DbError> {
+        if self.rol_de_usuario_id(id)?.is_none() {
+            return Err(DbError::NoEncontrado(format!(
+                "No existe una cuenta con id {id}"
+            )));
+        }
+        self.escribir_credencial(id, nueva, actor, true)
+    }
+
+    /// Contraseña de emergencia de un alumno, puesta por un docente (S11).
+    ///
+    /// Sólo estudiantes: el docente no reasigna claves de otros docentes ni del
+    /// admin (eso es de S10 y de la ruta del admin). Igual que
+    /// `reasignar_credencial`, enciende la marca y audita al actor — aquí, el
+    /// docente.
+    ///
+    /// **No** crea ninguna sesión ni emite token: es una escritura y nada más.
+    /// El alumno entra por su cuenta y cambia la clave. Que el docente no abra
+    /// sesión en la UI no cambia el hecho de que conoce la clave: por eso queda
+    /// auditada y marcada.
+    pub fn credencial_de_emergencia(
+        &self,
+        id: i64,
+        nueva: &str,
+        docente: Option<i64>,
+    ) -> Result<(), DbError> {
+        match self.rol_de_usuario_id(id)?.as_deref() {
+            None => Err(DbError::NoEncontrado(format!(
+                "No existe una cuenta con id {id}"
+            ))),
+            Some("estudiante") => self.escribir_credencial(id, nueva, docente, true),
+            Some(_) => Err(DbError::Validacion(
+                "Esa cuenta no es de un estudiante: la contraseña de emergencia es sólo para alumnos"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Estudiantes del nodo para el panel del docente, con búsqueda opcional
+    /// (`GET /api/profesor/usuarios`, S11).
+    ///
+    /// Filtra sólo `rol = 'estudiante'`: un docente no aparece en la nómina de
+    /// alumnos. `q` es una subcadena sin distinguir mayúsculas sobre `usuario`
+    /// **o** `nombre` (S3: el nombre se repite, el usuario no).
+    ///
+    /// El plegado de mayúsculas se hace en Rust, no con `LIKE`: el `lower()` de
+    /// SQLite sólo pliega ASCII, así que «PÉREZ» no encontraría «Pérez». La
+    /// lista de un nodo escolar son decenas de filas, no millones.
+    ///
+    /// Ordena por `nombre COLLATE NOCASE` y desempata por `usuario`, igual que
+    /// `listar_usuarios_por_rol`, para que dos «Ana Pérez» queden en un orden
+    /// estable. Nunca devuelve el hash.
+    pub fn buscar_estudiantes(&self, q: Option<&str>) -> Result<Vec<EstudianteListado>, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, usuario, nombre, grado, idioma, estado, credencial_emergencia \
+             FROM usuarios WHERE rol = 'estudiante' \
+             ORDER BY nombre COLLATE NOCASE, usuario",
+        )?;
+        let estudiantes = stmt
+            .query_map([], |row| {
+                Ok(EstudianteListado {
+                    id: row.get(0)?,
+                    usuario: row.get(1)?,
+                    nombre: row.get(2)?,
+                    grado: row.get(3)?,
+                    idioma: row.get(4)?,
+                    estado: row.get(5)?,
+                    credencial_emergencia: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // `trim` antes de decidir: un `?q=` vacío o de espacios es «sin filtro».
+        let buscado = q.map(|t| t.trim().to_lowercase()).unwrap_or_default();
+        if buscado.is_empty() {
+            return Ok(estudiantes);
+        }
+        Ok(estudiantes
+            .into_iter()
+            .filter(|e| {
+                e.usuario.to_lowercase().contains(&buscado)
+                    || e.nombre.to_lowercase().contains(&buscado)
+            })
+            .collect())
     }
 
     /// Id y rol de una cuenta. El rol decide si la cuenta puede escribir un
@@ -1942,7 +2293,7 @@ mod tests {
         );
         // La contrasena minima (4) se guarda verificable.
         assert_eq!(
-            db.autenticar_usuario("ana.perez_1", "abcd").unwrap().id,
+            db.autenticar_usuario("ana.perez_1", "abcd").unwrap().usuario.id,
             creado.id
         );
         drop(db);
@@ -2027,9 +2378,13 @@ mod tests {
             .unwrap();
 
         let autenticado = db.autenticar_usuario("  LUIS ", "abcd").unwrap();
-        assert_eq!(autenticado.usuario, "luis");
-        assert_eq!(autenticado.rol, Rol::Estudiante);
-        assert_eq!(autenticado.estado, "activo");
+        assert_eq!(autenticado.usuario.usuario, "luis");
+        assert_eq!(autenticado.usuario.rol, Rol::Estudiante);
+        assert_eq!(autenticado.usuario.estado, "activo");
+        assert!(
+            !autenticado.debe_cambiar_password,
+            "una clave elegida por el alumno no es de emergencia (S12)"
+        );
 
         let desconocido = db
             .autenticar_usuario("nadie", "abcd")
@@ -2112,8 +2467,8 @@ mod tests {
 
         // Se leen igual al autenticar y en la lista.
         let autenticado = db.autenticar_usuario("ana", "clave1").unwrap();
-        assert_eq!(autenticado.grado.as_deref(), Some("5°"));
-        assert_eq!(autenticado.idioma.as_deref(), Some("wayuunaiki"));
+        assert_eq!(autenticado.usuario.grado.as_deref(), Some("5°"));
+        assert_eq!(autenticado.usuario.idioma.as_deref(), Some("wayuunaiki"));
         let estudiantes = db.listar_usuarios_por_rol(Rol::Estudiante).unwrap();
         let ana = estudiantes.iter().find(|u| u.usuario == "ana").unwrap();
         assert_eq!(ana.grado.as_deref(), Some("5°"));

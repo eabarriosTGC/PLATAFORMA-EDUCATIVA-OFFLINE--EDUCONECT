@@ -332,6 +332,8 @@ pub async fn login_handler(
         // El admin del dispositivo no vive en `usuarios`: no tiene nombre propio.
         nombre: payload.usuario,
         rol: Rol::Admin.as_str().to_string(),
+        // El admin del dispositivo no tiene credencial de emergencia (S12).
+        debe_cambiar_password: false,
     }))
 }
 

@@ -120,6 +120,216 @@ function setCategory(cat) {
   notifyState();
 }
 
+/* ── Perfil y contraseña del alumno (S8, S10, S12) ────────────
+   «Mi perfil» deja al alumno cambiar su grado y su idioma cuando quiera (S8) y
+   su propia contraseña con la actual por delante (S10). Si la contraseña vigente
+   la puso otra persona (`debe_cambiar_password`), el login avisa y abre este
+   formulario directamente (S12).
+
+   Regla de la tablet compartida: ninguna contraseña escrita se queda en el DOM
+   después de guardar, de fallar o de cerrar sesión. */
+var EduconectPerfil = (function () {
+  var ocupado = false;
+
+  function q(id) { return document.getElementById(id); }
+  function valor(id) { var el = q(id); return el ? String(el.value || '') : ''; }
+
+  function pintarEstado(id, mensaje) {
+    var caja = q(id);
+    if (caja) caja.textContent = mensaje || '';
+  }
+
+  function limpiarMensajes() {
+    ['perfil-estado', 'perfil-error', 'perfil-clave-estado', 'perfil-clave-error'].forEach(function (id) {
+      pintarEstado(id, '');
+    });
+  }
+
+  function limpiarClaves() {
+    ['perfil-clave-actual', 'perfil-clave-nueva', 'perfil-clave-repetir'].forEach(function (id) {
+      var campo = q(id);
+      if (campo) campo.value = '';
+    });
+  }
+
+  function haySesion() {
+    return typeof tokenEstudiante === 'function' && !!tokenEstudiante();
+  }
+
+  function actualizarCuenta() {
+    var cuenta = q('perfil-cuenta');
+    if (!cuenta) return;
+    var sesion = typeof leerSesionEstudiante === 'function' ? leerSesionEstudiante() : null;
+    cuenta.textContent = (sesion && sesion.usuario) || '—';
+  }
+
+  function avisoEmergencia(activo) {
+    var aviso = q('perfil-aviso-emergencia');
+    if (!aviso) return;
+    aviso.hidden = !activo;
+    aviso.textContent = activo ? 'Tu contraseña la estableció otra persona: cámbiala ahora.' : '';
+  }
+
+  /** Muestra el perfil o el aviso de «entra primero», según haya sesión. */
+  function refrescar() {
+    var conSesion = q('perfil-con-sesion');
+    var sinSesion = q('perfil-sin-sesion');
+    var sesion = haySesion();
+    if (conSesion) conSesion.hidden = !sesion;
+    if (sinSesion) sinSesion.hidden = sesion;
+    actualizarCuenta();
+    if (!sesion) {
+      avisoEmergencia(false);
+      limpiarClaves();
+      limpiarMensajes();
+    } else {
+      avisoEmergencia(typeof leerAvisoCredencial === 'function' && leerAvisoCredencial());
+    }
+  }
+
+  /**
+   * S12: tras el login. Si el servidor dice que la clave es de emergencia, se
+   * muestra el aviso y se abre el formulario de cambio directamente.
+   */
+  function aplicarSesion(respuesta) {
+    var debe = !!(respuesta && respuesta.debe_cambiar_password);
+    if (typeof guardarAvisoCredencial === 'function') guardarAvisoCredencial(debe);
+    refrescar();
+    if (!debe) return;
+    if (typeof setView === 'function') setView('perfil');
+    setTimeout(function () {
+      var campo = q('perfil-clave-actual');
+      if (campo) campo.focus();
+    }, 0);
+  }
+
+  function sesionVencida() {
+    if (typeof abrirLoginEstudiante === 'function') {
+      abrirLoginEstudiante('Tu sesión venció. Entra de nuevo para continuar.');
+    }
+  }
+
+  function bloquear(boton, texto) {
+    ocupado = true;
+    if (boton) { boton.disabled = true; boton.textContent = texto; }
+  }
+
+  function liberar(boton, texto) {
+    ocupado = false;
+    if (boton) { boton.disabled = false; boton.textContent = texto; }
+  }
+
+  function guardarPerfil() {
+    if (ocupado) return;
+    limpiarMensajes();
+    var datos = {};
+    var grado = valor('perfil-grado').trim();
+    var idioma = valor('perfil-idioma').trim();
+    if (grado) datos.grado = grado;
+    if (idioma) datos.idioma = idioma;
+    if (!datos.grado && !datos.idioma) {
+      pintarEstado('perfil-error', 'Escribe tu grado o elige tu idioma para guardar.');
+      return;
+    }
+    var boton = q('perfil-guardar');
+    bloquear(boton, 'Guardando…');
+    actualizarMiPerfil(datos).then(function () {
+      liberar(boton, 'Guardar cambios');
+      pintarEstado('perfil-estado', 'Guardado. Tu perfil ya quedó actualizado.');
+    }).catch(function (error) {
+      liberar(boton, 'Guardar cambios');
+      // El servidor es la autoridad sobre lo que se puede editar.
+      if (error && error.status === 401) {
+        pintarEstado('perfil-error', 'Tu sesión venció. Entra de nuevo para guardar.');
+        sesionVencida();
+        return;
+      }
+      pintarEstado('perfil-error', (error && error.message) || 'No se pudo guardar tu perfil.');
+    });
+  }
+
+  function cambiarClave() {
+    if (ocupado) return;
+    limpiarMensajes();
+    var actual = valor('perfil-clave-actual');
+    var nueva = valor('perfil-clave-nueva');
+    var repetir = valor('perfil-clave-repetir');
+    if (!actual || !nueva || !repetir) {
+      pintarEstado('perfil-clave-error', 'Completa la contraseña actual, la nueva y su repetición.');
+      return;
+    }
+    if (nueva !== repetir) {
+      pintarEstado('perfil-clave-error', 'La contraseña nueva y su repetición no coinciden.');
+      if (q('perfil-clave-nueva')) q('perfil-clave-nueva').value = '';
+      if (q('perfil-clave-repetir')) q('perfil-clave-repetir').value = '';
+      if (q('perfil-clave-nueva')) q('perfil-clave-nueva').focus();
+      return;
+    }
+    if (nueva.length < 4) {
+      pintarEstado('perfil-clave-error', 'La contraseña nueva debe tener al menos 4 caracteres.');
+      return;
+    }
+    var boton = q('perfil-clave-guardar');
+    bloquear(boton, 'Cambiando…');
+    cambiarMiCredencial(actual, nueva).then(function () {
+      liberar(boton, 'Cambiar contraseña');
+      // La clave no se queda en pantalla y la marca de emergencia se apaga (S12).
+      limpiarClaves();
+      avisoEmergencia(false);
+      pintarEstado('perfil-clave-estado', 'Contraseña cambiada. La próxima vez entra con la nueva.');
+    }).catch(function (error) {
+      liberar(boton, 'Cambiar contraseña');
+      // Tablet compartida: la clave escrita no queda en pantalla tras fallar.
+      limpiarClaves();
+      if (q('perfil-clave-actual')) q('perfil-clave-actual').focus();
+      pintarEstado('perfil-clave-error', (error && error.message) || 'No se pudo cambiar la contraseña.');
+    });
+  }
+
+  function iniciar() {
+    var formPerfil = q('perfil-form');
+    var formClave = q('perfil-clave-form');
+    if (!formPerfil && !formClave) return;
+
+    if (formPerfil) {
+      formPerfil.addEventListener('submit', function (evento) {
+        evento.preventDefault();
+        guardarPerfil();
+      });
+    }
+    if (formClave) {
+      formClave.addEventListener('submit', function (evento) {
+        evento.preventDefault();
+        cambiarClave();
+      });
+    }
+
+    var entrar = q('perfil-entrar-sesion');
+    if (entrar) {
+      entrar.addEventListener('click', function () {
+        if (typeof abrirLoginEstudiante === 'function') abrirLoginEstudiante('');
+      });
+    }
+
+    // Al abrir la vista se refresca: la sesión pudo abrirse o cerrarse antes.
+    if (typeof onStateChange === 'function') {
+      onStateChange(function () {
+        if (AppState.activeView === 'perfil') refrescar();
+      });
+    }
+
+    refrescar();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', iniciar);
+  } else {
+    iniciar();
+  }
+
+  return { refrescar: refrescar, aplicarSesion: aplicarSesion };
+})();
+
 /* ── Login y sesión del alumno (S14) ───────────────────────────────────
    El modal "¿Quién está aprendiendo?" deja de pedir un nombre a mano: ahora
    entra con usuario y contraseña, o crea la cuenta. El token queda en
@@ -220,6 +430,8 @@ var EduconectLogin = (function () {
     actualizarSaludo();
     actualizarBotonSalir();
     refrescarProgreso();
+    // S12: si la clave la puso otra persona, avisar y abrir el cambio.
+    if (typeof EduconectPerfil !== 'undefined') EduconectPerfil.aplicarSesion(respuesta);
   }
 
   function limpiarRegistro() {
@@ -315,6 +527,7 @@ var EduconectLogin = (function () {
     AppState.progreso = [];
     actualizarSaludo();
     limpiarRegistro();
+    if (typeof EduconectPerfil !== 'undefined') EduconectPerfil.refrescar();
     notifyState();
     abrir('', 'login');
   }

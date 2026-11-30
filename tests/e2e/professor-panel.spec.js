@@ -29,6 +29,10 @@ test.describe('Panel del profesor', () => {
     test.skip(!password, 'Defina E2E_ADMIN_PASSWORD para validar el flujo autenticado');
 
     await page.goto('/profesor/');
+    // El panel arranca en modo cuenta (docente). Este test usa la credencial del
+    // administrador del dispositivo, asi que marca la casilla explicita: el panel
+    // hace UNA sola peticion al endpoint elegido, nunca prueba los dos.
+    await page.locator('#login-modo-admin').check();
     await page.locator('#login-password').fill(password);
     await page.getByRole('button', { name: 'Entrar al panel' }).click();
 

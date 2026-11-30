@@ -176,6 +176,18 @@
       </a>
     </div>
 
+    <!-- Sección: Mi cuenta -->
+    <div class="sidebar-section">
+      <div class="sidebar-section-title">MI CUENTA</div>
+      <a href="#perfil" data-view="perfil" class="sidebar-item sidebar-item-sm">
+        <span class="sidebar-item-icon">👤</span>
+        <div class="sidebar-item-text">
+          <span class="sidebar-item-title">Mi perfil</span>
+          <span class="sidebar-item-desc">Grado, idioma y contraseña</span>
+        </div>
+      </a>
+    </div>
+
     <!-- Footer con toggle -->
     <div class="sidebar-footer">
       <label class="toggle-rol" id="toggle-rol">
@@ -304,6 +316,58 @@
         </div>
         <div class="progreso-list" id="progreso-list"></div>
         <div class="empty-state" id="progreso-empty" style="display:none;">Aún no tienes progreso guardado. ¡Empieza un curso!</div>
+      </section>
+
+      <!-- Vista Mi perfil (S8 grado/idioma, S10 cambio de clave, S12 aviso) -->
+      <section id="view-perfil" class="view-section view-hidden">
+        <div class="section-title">👤 Mi perfil</div>
+
+        <div class="perfil-sin-sesion" id="perfil-sin-sesion" hidden>
+          <p>Entra con tu usuario y tu contraseña para ver y cambiar tu perfil.</p>
+          <button class="quiz-primary" id="perfil-entrar-sesion" type="button">Entrar con mi cuenta</button>
+        </div>
+
+        <div id="perfil-con-sesion" hidden>
+          <div class="perfil-aviso" id="perfil-aviso-emergencia" role="alert" hidden></div>
+
+          <div class="perfil-cards">
+            <div class="perfil-card">
+              <h2 class="perfil-titulo">Mis datos</h2>
+              <p class="perfil-hint">Tu usuario es tu identidad y no se puede cambiar. Tu grado y tu idioma sí: cámbialos cuando quieras.</p>
+              <p class="perfil-cuenta">Usuario: <strong id="perfil-cuenta">—</strong></p>
+              <form id="perfil-form" novalidate>
+                <label class="perfil-label" for="perfil-grado">Grado</label>
+                <input class="perfil-input" id="perfil-grado" maxlength="20" autocomplete="off" placeholder="Ej.: 5°">
+                <label class="perfil-label" for="perfil-idioma">Idioma</label>
+                <select class="perfil-input" id="perfil-idioma">
+                  <option value="">Sin declarar</option>
+                  <option value="es">Español</option>
+                  <option value="wayuunaiki">Wayuunaiki</option>
+                </select>
+                <p class="perfil-hint">Deja un campo en blanco si no quieres cambiarlo.</p>
+                <button class="quiz-primary" id="perfil-guardar" type="submit">Guardar cambios</button>
+              </form>
+              <p class="perfil-estado" id="perfil-estado" role="status" aria-live="polite"></p>
+              <p class="perfil-error" id="perfil-error" role="alert"></p>
+            </div>
+
+            <div class="perfil-card">
+              <h2 class="perfil-titulo">Cambiar contraseña</h2>
+              <p class="perfil-hint">Necesitas tu contraseña actual. La nueva la eliges tú: nadie más la sabrá.</p>
+              <form id="perfil-clave-form" novalidate>
+                <label class="perfil-label" for="perfil-clave-actual">Contraseña actual</label>
+                <input class="perfil-input" id="perfil-clave-actual" type="password" maxlength="72" autocomplete="current-password">
+                <label class="perfil-label" for="perfil-clave-nueva">Contraseña nueva</label>
+                <input class="perfil-input" id="perfil-clave-nueva" type="password" maxlength="72" autocomplete="new-password">
+                <label class="perfil-label" for="perfil-clave-repetir">Repite la contraseña nueva</label>
+                <input class="perfil-input" id="perfil-clave-repetir" type="password" maxlength="72" autocomplete="new-password">
+                <button class="quiz-primary" id="perfil-clave-guardar" type="submit">Cambiar contraseña</button>
+              </form>
+              <p class="perfil-estado" id="perfil-clave-estado" role="status" aria-live="polite"></p>
+              <p class="perfil-error" id="perfil-clave-error" role="alert"></p>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- Vista Videos Descargados -->

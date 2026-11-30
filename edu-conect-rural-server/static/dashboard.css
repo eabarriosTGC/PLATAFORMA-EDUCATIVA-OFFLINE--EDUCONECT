@@ -1148,3 +1148,56 @@ body {
   color: var(--text);
   font-weight: 600;
 }
+
+/* ── Mi perfil del alumno (T7, S8/S10/S12) ── */
+#perfil-sin-sesion[hidden],
+#perfil-con-sesion[hidden],
+#perfil-aviso-emergencia[hidden] { display: none !important; }
+.perfil-sin-sesion {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 20px;
+  max-width: 520px;
+}
+.perfil-sin-sesion p { margin: 0 0 14px; color: var(--text-muted); }
+.perfil-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.perfil-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px;
+}
+.perfil-titulo { font-size: 1rem; margin: 0 0 8px; color: var(--text); }
+.perfil-hint { font-size: .8rem; color: var(--text-muted); margin: 0 0 12px; }
+.perfil-cuenta { font-size: .85rem; margin: 0 0 14px; color: var(--text); }
+.perfil-label { display: block; font-weight: 600; font-size: .82rem; margin: 0 0 5px; }
+.perfil-input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  margin-bottom: 12px;
+}
+.perfil-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.perfil-estado { font-size: .82rem; font-weight: 600; color: var(--success); margin: 12px 0 0; }
+.perfil-estado:empty { display: none; }
+.perfil-error { font-size: .82rem; color: var(--danger); margin: 8px 0 0; }
+.perfil-error:empty { display: none; }
+.perfil-aviso {
+  border: 1px solid #cf594b;
+  background: #fff3f1;
+  border-radius: 12px;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  font-weight: 700;
+  color: var(--danger);
+}

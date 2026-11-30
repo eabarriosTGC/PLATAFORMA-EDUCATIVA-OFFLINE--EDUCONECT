@@ -3,9 +3,9 @@
 #
 # Por qué existe: Windows 11 con Smart App Control en "enforcement" bloquea los
 # binarios de test recién compilados (os error 4551, "una directiva de Control de
-# aplicaciones bloqueó este archivo"). Además, cinco tests de `config::tests_raices`
-# afirman separadores de ruta POSIX y fallan en Windows por diseño, no por error.
-# En Linux la suite entera pasa.
+# aplicaciones bloqueó este archivo"). En Linux la suite entera pasa, y desde T13
+# los cinco tests de rutas de `config::tests_raices` ya no dependen del separador:
+# construyen las dos partes con `PathBuf::join` sobre raíces absolutas reales.
 #
 # Uso, desde Windows:
 #   wsl -d Ubuntu -- bash edu-conect-rural-server/scripts/test-linux.sh

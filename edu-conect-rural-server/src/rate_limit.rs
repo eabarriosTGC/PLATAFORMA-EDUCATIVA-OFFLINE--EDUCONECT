@@ -53,12 +53,6 @@ impl RateLimiter {
         entry.push(now);
         true
     }
-
-    /// Solo para tests: resetea el estado.
-    #[cfg(test)]
-    pub async fn reset(&self) {
-        self.buckets.lock().await.clear();
-    }
 }
 
 #[cfg(test)]

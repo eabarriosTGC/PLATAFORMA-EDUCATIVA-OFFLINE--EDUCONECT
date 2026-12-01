@@ -551,6 +551,10 @@ impl Database {
     /// `[a-z0-9._-]`, empezando por letra. Es la regla única del alta; el login
     /// solo normaliza, porque ahí un valor raro es una credencial incorrecta y
     /// no un error de formulario.
+    ///
+    /// La comprobación de nombres reservados va aquí, sobre el valor ya
+    /// normalizado, para que valga en todas las vías de alta que comparten este
+    /// método (auto-registro, docente → alumno, admin → docente).
     fn normalizar_usuario(usuario: &str) -> Result<String, DbError> {
         let normalizado = usuario.trim().to_lowercase();
         if !(3..=40).contains(&normalizado.chars().count()) {
@@ -573,6 +577,12 @@ impl Database {
                  y debe empezar por una letra"
                     .into(),
             ));
+        }
+
+        // `admin` es a la vez el `usuario` del admin del dispositivo y el
+        // `propietario` de los cuestionarios heredados (A6).
+        if USUARIOS_RESERVADOS.contains(&normalizado.as_str()) {
+            return Err(DbError::Validacion(MENSAJE_USUARIO_RESERVADO.into()));
         }
         Ok(normalizado)
     }
@@ -1374,7 +1384,8 @@ impl Database {
     /// `propietario` de un cuestionario, sin filtrar por quién pregunta.
     ///
     /// `obtener_quiz` exige ser el dueño; la nómina necesita primero saber de
-    /// quién es el quiz para poder responder 403 (o 404 si no existe).
+    /// quién es el quiz para poder responder 403 (o 404 si no existe). Quién
+    /// puede reclamar ese propietario lo decide `propietario_reclamable` (A6).
     pub fn propietario_de_quiz(&self, quiz_id: i64) -> Result<Option<String>, DbError> {
         let conn = self.conn()?;
         match conn.query_row(
@@ -1916,6 +1927,64 @@ impl Database {
     }
 }
 
+/// Nombres de usuario que el alta no acepta (A6).
+///
+/// `admin` es a la vez el `usuario` del admin del dispositivo y el
+/// `propietario` de los cuestionarios heredados: una cuenta educativa con ese
+/// nombre heredaría esos cuestionarios por texto. Los otros tres cierran la
+/// misma familia antes de que alguien la abra. La comparación es sobre el
+/// usuario ya normalizado (`normalizar_usuario`), así que `Admin` o `ADMIN`
+/// caen igual.
+const USUARIOS_RESERVADOS: &[&str] = &["admin", "administrador", "root", "system"];
+
+/// Mensaje único del rechazo por nombre de usuario reservado (A6).
+///
+/// Lo usan la regla del alta (`normalizar_usuario`) y el alta de cuestionarios,
+/// que también necesita decir que el nombre no es utilizable.
+pub const MENSAJE_USUARIO_RESERVADO: &str = "Ese usuario está reservado: elige otro nombre";
+
+/// `propietario` con el que se guardaron los cuestionarios heredados (A6).
+///
+/// `quizzes.propietario` es texto libre y esas filas lo llevan así. El mismo
+/// texto es el `sub` del token del admin del dispositivo y el `usuario` de
+/// `admin_usuarios`, que es justo lo que volvía ambiguo el nombre.
+pub const PROPIETARIO_ADMIN: &str = "admin";
+
+/// Regla única de propiedad de un cuestionario (A6).
+///
+/// La propiedad **no** se decide comparando el texto de `propietario` con el
+/// `usuario` del llamante: los cuestionarios heredados llevan `"admin"`, así
+/// que una cuenta educativa llamada `admin` los heredaría todos. Por eso la
+/// sesión se traduce antes a lo que puede reclamar:
+///
+/// - el admin del dispositivo (token sin rol, o con rol `admin`) reclama
+///   `"admin"`, que es su propio `sub`: ve y administra exactamente lo mismo
+///   que antes;
+/// - cualquier otra cuenta reclama su propio `usuario`;
+/// - una cuenta educativa llamada `"admin"` no reclama nada: ese texto es del
+///   administrador y un nombre no lo transfiere.
+///
+/// Devuelve el texto listo para `WHERE propietario = ?1`; `None` significa "no
+/// puede reclamar ninguna fila de `quizzes`". La lista, el alta y cada lectura
+/// o escritura preguntan aquí, para que la regla no se duplique.
+pub fn propietario_reclamable<'a>(usuario: &'a str, rol: Option<&str>) -> Option<&'a str> {
+    let nombre_reservado = usuario.trim().eq_ignore_ascii_case(PROPIETARIO_ADMIN);
+    if es_admin_del_dispositivo(rol) || !nombre_reservado {
+        Some(usuario)
+    } else {
+        None
+    }
+}
+
+/// Sesión del admin del dispositivo: token sin rol, o con rol `admin`.
+///
+/// Es el único criterio de rol que usa la propiedad (A6). Cualquier rol
+/// educativo (`docente`, `estudiante`) queda fuera de los cuestionarios
+/// heredados, sin importar con qué `usuario` haya entrado.
+fn es_admin_del_dispositivo(rol: Option<&str>) -> bool {
+    matches!(rol, None | Some("admin"))
+}
+
 /// Mensaje en español del rechazo por techo de intentos (S17). Vive aquí,
 /// junto a la regla que lo produce, para que el cliente reciba exactamente el
 /// mismo texto que cuando la comprobación estaba en el handler.
@@ -2400,6 +2469,49 @@ mod tests {
     }
 
     #[test]
+    fn test_crear_usuario_rechaza_los_nombres_reservados() {
+        // A6: `admin` es el `usuario` del admin del dispositivo y el
+        // `propietario` de los cuestionarios heredados. Un alta con ese nombre
+        // crearia una cuenta educativa que hereda esa propiedad por texto, asi
+        // que la regla unica del alta lo rechaza — y con el, a su familia —
+        // despues de normalizar.
+        let (db, path) = db_con_usuarios("usr-reservados");
+        for reservado in [
+            "admin",
+            "Admin",
+            "ADMIN",
+            "  Admin  ",
+            "administrador",
+            "root",
+            "system",
+        ] {
+            let err = db
+                .crear_usuario(&nuevo(reservado, "Intruso", "clave1"), Rol::Docente, None)
+                .expect_err(&format!("'{reservado}' debe rechazarse"));
+            assert!(
+                matches!(err, DbError::Validacion(_)),
+                "'{reservado}' debe rechazarse como Validacion: {err:?}"
+            );
+            assert!(
+                err.to_string().to_lowercase().contains("reservado"),
+                "el mensaje dice que el nombre esta reservado: {err}"
+            );
+        }
+        assert!(
+            db.listar_usuarios_por_rol(Rol::Docente).unwrap().is_empty(),
+            "ningun alta reservada deja filas"
+        );
+
+        // El parecido no es el nombre: `admin2` sigue siendo un alta valida.
+        let creado = db
+            .crear_usuario(&nuevo("admin2", "Admin Dos", "clave1"), Rol::Docente, None)
+            .expect("admin2 no es un nombre reservado");
+        assert_eq!(creado.usuario, "admin2");
+        drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
     fn test_autenticar_usuario_y_errores_que_no_filtran() {
         let (db, path) = db_con_usuarios("usr-login");
         db.crear_usuario(&nuevo("luis", "Luis", "abcd"), Rol::Estudiante, None)
@@ -2533,9 +2645,16 @@ mod tests {
         assert_eq!(idioma, None, "la columna idioma quedó NULL");
 
         // Un admin tampoco guarda grado, aunque llegue por la capa de datos.
+        // (`root` seria un nombre reservado desde A6: se usa uno cualquiera.)
         let admin = db
             .crear_usuario(
-                &nuevo_con("root", "Root", "clave2", Some("3°"), Some("es")),
+                &nuevo_con(
+                    "coordinador",
+                    "Coordinador",
+                    "clave2",
+                    Some("3°"),
+                    Some("es"),
+                ),
                 Rol::Admin,
                 None,
             )

@@ -1,4 +1,4 @@
-use crate::db::{Database, DbError};
+use crate::db::{propietario_reclamable, Database, DbError, MENSAJE_USUARIO_RESERVADO};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -420,10 +420,22 @@ impl Database {
             .optional()?
             .ok_or_else(|| DbError::NoEncontrado("Cuestionario no encontrado".into()))
     }
-    pub fn listar_quizzes(&self, owner: &str) -> Result<Vec<QuizResumen>, DbError> {
+    /// Lista los cuestionarios que la sesión puede reclamar.
+    ///
+    /// El filtro no es el `usuario` a secas: lo decide
+    /// `propietario_reclamable` (A6), para que el texto `"admin"` de los
+    /// cuestionarios heredados no se herede por nombre.
+    pub fn listar_quizzes(
+        &self,
+        usuario: &str,
+        rol: Option<&str>,
+    ) -> Result<Vec<QuizResumen>, DbError> {
+        let Some(dueno) = propietario_reclamable(usuario, rol) else {
+            return Ok(Vec::new());
+        };
         let c = self.conn()?;
         let mut s = c.prepare("SELECT id,titulo,descripcion,tema,preguntas,actualizado_en,publicado FROM quizzes WHERE propietario=?1 ORDER BY actualizado_en DESC,id DESC")?;
-        let rows = s.query_map([owner], |r| {
+        let rows = s.query_map([dueno], |r| {
             let raw: String = r.get(4)?;
             let n = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
                 .map(|v| v.len())
@@ -440,15 +452,31 @@ impl Database {
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
-    pub fn obtener_quiz(&self, id: i64, owner: &str) -> Result<Quiz, DbError> {
-        self.conn()?.query_row("SELECT id,titulo,descripcion,tema,preguntas,propietario,creado_en,actualizado_en,intentos_permitidos,mostrar_respuestas FROM quizzes WHERE id=?1 AND propietario=?2",params![id,owner],map_quiz).optional()?.ok_or_else(||DbError::NoEncontrado("Cuestionario no encontrado".into()))
+    /// Un cuestionario, si esta sesión es su dueña.
+    ///
+    /// La propiedad la decide `propietario_reclamable` (A6): `"admin"` es del
+    /// admin del dispositivo, no de cualquier cuenta que se llame así.
+    pub fn obtener_quiz(&self, id: i64, usuario: &str, rol: Option<&str>) -> Result<Quiz, DbError> {
+        let Some(dueno) = propietario_reclamable(usuario, rol) else {
+            return Err(DbError::NoEncontrado("Cuestionario no encontrado".into()));
+        };
+        self.conn()?.query_row("SELECT id,titulo,descripcion,tema,preguntas,propietario,creado_en,actualizado_en,intentos_permitidos,mostrar_respuestas FROM quizzes WHERE id=?1 AND propietario=?2",params![id,dueno],map_quiz).optional()?.ok_or_else(||DbError::NoEncontrado("Cuestionario no encontrado".into()))
     }
-    pub fn publicar_quiz(&self, id: i64, owner: &str, publicado: bool) -> Result<(), DbError> {
+    pub fn publicar_quiz(
+        &self,
+        id: i64,
+        usuario: &str,
+        rol: Option<&str>,
+        publicado: bool,
+    ) -> Result<(), DbError> {
+        let Some(dueno) = propietario_reclamable(usuario, rol) else {
+            return Err(DbError::NoEncontrado("Cuestionario no encontrado".into()));
+        };
         let valor = if publicado { 1 } else { 0 };
         let n = self.conn()?.execute(
             "UPDATE quizzes SET publicado=?1,actualizado_en=CURRENT_TIMESTAMP \
              WHERE id=?2 AND propietario=?3",
-            params![valor, id, owner],
+            params![valor, id, dueno],
         )?;
         if n == 0 {
             Err(DbError::NoEncontrado("Cuestionario no encontrado".into()))
@@ -456,30 +484,56 @@ impl Database {
             Ok(())
         }
     }
-    pub fn crear_quiz(&self, owner: &str, p: &QuizPayload) -> Result<Quiz, DbError> {
+    /// Crea un cuestionario cuyo propietario es la sesión.
+    ///
+    /// Una cuenta educativa cuyo `usuario` es el nombre reservado del
+    /// administrador no puede ser propietaria (A6): la fila quedaría con el
+    /// texto `"admin"` y sería invisible para quien la creó. Se rechaza con un
+    /// error de validación en vez de escribir una fila huérfana.
+    pub fn crear_quiz(
+        &self,
+        usuario: &str,
+        rol: Option<&str>,
+        p: &QuizPayload,
+    ) -> Result<Quiz, DbError> {
         validar(p)?;
+        let Some(dueno) = propietario_reclamable(usuario, rol) else {
+            return Err(DbError::Validacion(MENSAJE_USUARIO_RESERVADO.into()));
+        };
         let raw =
             serde_json::to_string(&p.preguntas).map_err(|e| DbError::Validacion(e.to_string()))?;
         let mostrar = if p.mostrar_respuestas { 1 } else { 0 };
         let c = self.conn()?;
-        c.execute("INSERT INTO quizzes(titulo,descripcion,tema,preguntas,propietario,intentos_permitidos,mostrar_respuestas) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![p.titulo.trim(),p.descripcion.trim(),p.tema.trim(),raw,owner,p.intentos_permitidos,mostrar])?;
-        self.obtener_quiz(c.last_insert_rowid(), owner)
+        c.execute("INSERT INTO quizzes(titulo,descripcion,tema,preguntas,propietario,intentos_permitidos,mostrar_respuestas) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![p.titulo.trim(),p.descripcion.trim(),p.tema.trim(),raw,dueno,p.intentos_permitidos,mostrar])?;
+        self.obtener_quiz(c.last_insert_rowid(), usuario, rol)
     }
-    pub fn actualizar_quiz(&self, id: i64, owner: &str, p: &QuizPayload) -> Result<Quiz, DbError> {
+    pub fn actualizar_quiz(
+        &self,
+        id: i64,
+        usuario: &str,
+        rol: Option<&str>,
+        p: &QuizPayload,
+    ) -> Result<Quiz, DbError> {
         validar(p)?;
+        let Some(dueno) = propietario_reclamable(usuario, rol) else {
+            return Err(DbError::NoEncontrado("Cuestionario no encontrado".into()));
+        };
         let raw =
             serde_json::to_string(&p.preguntas).map_err(|e| DbError::Validacion(e.to_string()))?;
         let mostrar = if p.mostrar_respuestas { 1 } else { 0 };
-        let n=self.conn()?.execute("UPDATE quizzes SET titulo=?1,descripcion=?2,tema=?3,preguntas=?4,intentos_permitidos=?7,mostrar_respuestas=?8,actualizado_en=CURRENT_TIMESTAMP WHERE id=?5 AND propietario=?6",params![p.titulo.trim(),p.descripcion.trim(),p.tema.trim(),raw,id,owner,p.intentos_permitidos,mostrar])?;
+        let n=self.conn()?.execute("UPDATE quizzes SET titulo=?1,descripcion=?2,tema=?3,preguntas=?4,intentos_permitidos=?7,mostrar_respuestas=?8,actualizado_en=CURRENT_TIMESTAMP WHERE id=?5 AND propietario=?6",params![p.titulo.trim(),p.descripcion.trim(),p.tema.trim(),raw,id,dueno,p.intentos_permitidos,mostrar])?;
         if n == 0 {
             return Err(DbError::NoEncontrado("Cuestionario no encontrado".into()));
         }
-        self.obtener_quiz(id, owner)
+        self.obtener_quiz(id, usuario, rol)
     }
-    pub fn eliminar_quiz(&self, id: i64, owner: &str) -> Result<(), DbError> {
+    pub fn eliminar_quiz(&self, id: i64, usuario: &str, rol: Option<&str>) -> Result<(), DbError> {
+        let Some(dueno) = propietario_reclamable(usuario, rol) else {
+            return Err(DbError::NoEncontrado("Cuestionario no encontrado".into()));
+        };
         let n = self.conn()?.execute(
             "DELETE FROM quizzes WHERE id=?1 AND propietario=?2",
-            params![id, owner],
+            params![id, dueno],
         )?;
         if n == 0 {
             Err(DbError::NoEncontrado("Cuestionario no encontrado".into()))
@@ -487,10 +541,16 @@ impl Database {
             Ok(())
         }
     }
-    pub fn duplicar_quiz(&self, id: i64, owner: &str) -> Result<Quiz, DbError> {
-        let q = self.obtener_quiz(id, owner)?;
+    pub fn duplicar_quiz(
+        &self,
+        id: i64,
+        usuario: &str,
+        rol: Option<&str>,
+    ) -> Result<Quiz, DbError> {
+        let q = self.obtener_quiz(id, usuario, rol)?;
         self.crear_quiz(
-            owner,
+            usuario,
+            rol,
             &QuizPayload {
                 titulo: format!("{} (copia)", q.titulo),
                 descripcion: q.descripcion,

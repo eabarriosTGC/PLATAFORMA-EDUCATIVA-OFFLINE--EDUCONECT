@@ -1333,7 +1333,7 @@ async fn quiz_listar(
 ) -> Result<Json<Vec<QuizResumen>>, (StatusCode, Json<ApiError>)> {
     state
         .db
-        .listar_quizzes(&user.usuario)
+        .listar_quizzes(&user.usuario, user.rol.as_deref())
         .map(Json)
         .map_err(map_db_error)
 }
@@ -1344,7 +1344,7 @@ async fn quiz_obtener(
 ) -> Result<Json<Quiz>, (StatusCode, Json<ApiError>)> {
     state
         .db
-        .obtener_quiz(id, &user.usuario)
+        .obtener_quiz(id, &user.usuario, user.rol.as_deref())
         .map(Json)
         .map_err(map_db_error)
 }
@@ -1355,7 +1355,7 @@ async fn quiz_crear(
 ) -> Result<(StatusCode, Json<Quiz>), (StatusCode, Json<ApiError>)> {
     state
         .db
-        .crear_quiz(&user.usuario, &p)
+        .crear_quiz(&user.usuario, user.rol.as_deref(), &p)
         .map(|q| (StatusCode::CREATED, Json(q)))
         .map_err(map_db_error)
 }
@@ -1374,7 +1374,7 @@ async fn quiz_actualizar(
 ) -> Result<Json<Quiz>, (StatusCode, Json<ApiError>)> {
     state
         .db
-        .actualizar_quiz(id, &user.usuario, &p)
+        .actualizar_quiz(id, &user.usuario, user.rol.as_deref(), &p)
         .map(Json)
         .map_err(map_db_error)
 }
@@ -1385,7 +1385,7 @@ async fn quiz_eliminar(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
     state
         .db
-        .eliminar_quiz(id, &user.usuario)
+        .eliminar_quiz(id, &user.usuario, user.rol.as_deref())
         .map(|_| Json(serde_json::json!({"ok":true})))
         .map_err(map_db_error)
 }
@@ -1397,7 +1397,7 @@ async fn quiz_publicar(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
     state
         .db
-        .publicar_quiz(id, &user.usuario, p.publicado)
+        .publicar_quiz(id, &user.usuario, user.rol.as_deref(), p.publicado)
         .map(|_| Json(serde_json::json!({"ok": true, "publicado": p.publicado})))
         .map_err(map_db_error)
 }
@@ -1408,7 +1408,7 @@ async fn quiz_duplicar(
 ) -> Result<(StatusCode, Json<Quiz>), (StatusCode, Json<ApiError>)> {
     state
         .db
-        .duplicar_quiz(id, &user.usuario)
+        .duplicar_quiz(id, &user.usuario, user.rol.as_deref())
         .map(|q| (StatusCode::CREATED, Json(q)))
         .map_err(map_db_error)
 }
@@ -1418,13 +1418,15 @@ async fn profesor_participantes_quiz(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
-    // Propiedad del dato: `quizzes.propietario` (texto) contra el `sub` del
-    // token. Se consulta aparte de `obtener_quiz` para poder distinguir un 403
-    // (quiz de otro docente) de un 404 (quiz inexistente).
+    // Propiedad del dato: `quizzes.propietario` es texto y los cuestionarios
+    // legados lo llevan en `"admin"`. Se consulta aparte de `obtener_quiz` para
+    // poder distinguir un 403 (quiz de otro docente) de un 404 (quiz
+    // inexistente).
     //
-    // Nota histórica: los cuestionarios legados llevan `propietario = "admin"`.
-    // El token del admin del dispositivo también tiene `sub = "admin"`, así que
-    // coincide por las dos vías; cualquier docente recibe 403 sobre ellos.
+    // A6: el texto no decide por sí solo. `propietario_reclamable` traduce la
+    // sesión al propietario que puede reclamar, y una cuenta educativa llamada
+    // `admin` no reclama el texto `"admin"`: ese cuestionario es del admin del
+    // dispositivo y un nombre no lo hereda.
     let propietario = state
         .db
         .propietario_de_quiz(id)
@@ -1456,7 +1458,9 @@ async fn profesor_participantes_quiz(
         }
     };
 
-    if !es_admin && user.usuario != propietario {
+    let reclama = db::propietario_reclamable(&user.usuario, user.rol.as_deref())
+        == Some(propietario.as_str());
+    if !es_admin && !reclama {
         return Err(error_response(
             StatusCode::FORBIDDEN,
             "Este cuestionario pertenece a otro docente",
@@ -3156,6 +3160,14 @@ mod http_usuarios {
         estado == StatusCode::UNAUTHORIZED || estado == StatusCode::FORBIDDEN
     }
 
+    /// Filas de `usuarios` en el nodo: un alta rechazada no puede dejar ninguna.
+    fn filas_usuarios(db: &Database) -> i64 {
+        db.conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM usuarios", [], |r| r.get(0))
+            .unwrap()
+    }
+
     /// Alta por auto-registro seguida de login: devuelve el token emitido.
     async fn registrarse_y_entrar(
         router: &Router,
@@ -3285,6 +3297,80 @@ mod http_usuarios {
             db.listar_usuarios_por_rol(Rol::Estudiante).unwrap().len(),
             1,
             "el alta rechazada no deja filas"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn alta_rechaza_los_usuarios_reservados_en_las_tres_vias() {
+        // A6: `admin` es a la vez el `usuario` del admin del dispositivo y el
+        // `propietario` de los cuestionarios heredados. Un alta con ese nombre
+        // crearia una cuenta educativa que hereda datos ajenos por texto, asi
+        // que la regla unica del alta (`Database::crear_usuario`) lo rechaza en
+        // las tres vias: auto-registro, admin -> docente y docente -> estudiante.
+        let (state, dir) = AppState::for_test("usr-reservados-http");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let profe = crear_docente_y_entrar(&router, &admin, "profe", "Profe Uno", "clave1").await;
+        let filas_antes = filas_usuarios(&db);
+
+        for reservado in ["admin", "Admin", "ADMIN", "administrador", "root", "system"] {
+            for (ruta, token) in [
+                ("/api/usuarios", None),
+                ("/admin/usuarios", Some(admin.as_str())),
+                ("/api/profesor/usuarios", Some(profe.as_str())),
+            ] {
+                let (estado, cuerpo) = pedir(
+                    &router,
+                    "POST",
+                    ruta,
+                    token,
+                    Some(serde_json::json!({
+                        "usuario": reservado, "nombre": "Reservado", "password": "clave1"
+                    })),
+                )
+                .await;
+                assert_eq!(
+                    estado,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "'{reservado}' debe rechazarse en {ruta}: {cuerpo}"
+                );
+                let mensaje = como_json(&cuerpo)["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase();
+                assert!(
+                    mensaje.contains("reservado"),
+                    "el mensaje dice que el nombre esta reservado: {cuerpo}"
+                );
+                assert_eq!(
+                    filas_usuarios(&db),
+                    filas_antes,
+                    "el alta rechazada no deja filas"
+                );
+            }
+        }
+
+        // El parecido no es el nombre: `admin2` sigue siendo un alta valida y el
+        // camino feliz del auto-registro no se toca.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/api/usuarios",
+            None,
+            Some(serde_json::json!({
+                "usuario": "admin2", "nombre": "Admin Dos", "password": "clave2"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "admin2 es valido: {cuerpo}");
+        assert_eq!(
+            filas_usuarios(&db),
+            filas_antes + 1,
+            "el alta valida si deja fila"
         );
 
         let _ = std::fs::remove_dir_all(dir);
@@ -4632,6 +4718,51 @@ mod http_intentos {
             .unwrap()
     }
 
+    /// Inserta un cuestionario directamente, con el `propietario` que se pida.
+    ///
+    /// Es la forma de reproducir una fila heredada: los cuestionarios viejos
+    /// llevan `propietario = 'admin'` y el alta normal nunca lo escribe asi.
+    fn quiz_de_propietario(db: &Database, titulo: &str, propietario: &str) -> i64 {
+        let conn = db.conn().unwrap();
+        conn.execute(
+            "INSERT INTO quizzes (titulo, descripcion, tema, preguntas, propietario) \
+             VALUES (?1, '', 'Matematicas', ?2, ?3)",
+            rusqlite::params![
+                titulo,
+                r#"[{"type":"choice","text":"2 + 2","options":["3","4"],"answer":1,"time":20}]"#,
+                propietario
+            ],
+        )
+        .expect("insertar cuestionario heredado");
+        conn.last_insert_rowid()
+    }
+
+    /// Inserta una cuenta como existiria antes de A6 (usuario ya reservado).
+    ///
+    /// La credencial es bcrypt de verdad para poder entrar por `/api/login`: lo
+    /// que se prueba no es el alta (que ahora lo rechaza) sino lo que esa cuenta
+    /// ya creada puede o no heredar.
+    fn cuenta_heredada(db: &Database, usuario: &str, rol: &str, nombre: &str) {
+        let hash = bcrypt::hash(CLAVE, 10).expect("hash de prueba");
+        db.conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO usuarios (usuario, nombre, rol, credencial_hash) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![usuario, nombre, rol, hash],
+            )
+            .expect("insertar cuenta heredada");
+    }
+
+    /// Titulos de una lista de cuestionarios del panel docente.
+    fn titulos(lista: &serde_json::Value) -> Vec<String> {
+        lista
+            .as_array()
+            .unwrap_or_else(|| panic!("la lista de quizzes debe ser una lista: {lista}"))
+            .iter()
+            .map(|q| q["titulo"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
     #[tokio::test]
     async fn responder_sin_token_es_401_y_las_rutas_publicas_siguen_sin_token() {
         // S13: el intento exige sesion. Sin token no se califica ni se guarda.
@@ -5452,6 +5583,145 @@ mod http_intentos {
             "el rechazo no deja un intento nuevo"
         );
         assert_eq!(filas_intentos(&db), 2, "la tabla entera queda igual");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn quiz_heredado_con_propietario_admin_no_se_hereda_por_nombre() {
+        // A6: `quizzes.propietario` es texto libre y los cuestionarios heredados
+        // lo llevan en `"admin"`, que es tambien el `usuario` del admin del
+        // dispositivo. Una cuenta educativa llamada `admin` (creada antes de que
+        // el nombre fuera reservado) no hereda esa propiedad: la sesion del
+        // administrador se reconoce por su rol, no por el nombre.
+        let (state, dir) = AppState::for_test("quiz-propietario-admin");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let profe = alta_docente(&router, &admin, "profe", "Profe Uno").await;
+        let otro = alta_docente(&router, &admin, "profe2", "Profe Dos").await;
+        // Fila anterior a A6: un docente con el usuario que hoy es reservado.
+        cuenta_heredada(&db, "admin", "docente", "Docente Heredado");
+        let heredado = entrar(&router, "admin").await;
+
+        let ajeno = quiz_de_propietario(&db, "Cuestionario heredado", "admin");
+        let propio = quiz_publicado(&router, &profe, "Sumas del docente").await;
+
+        // 1. La lista del docente trae solo lo suyo: el texto `"admin"` no se hereda.
+        let (estado, cuerpo) =
+            pedir(&router, "GET", "/api/profesor/quizzes", Some(&profe), None).await;
+        assert_eq!(estado, StatusCode::OK, "lista del docente: {cuerpo}");
+        assert_eq!(
+            titulos(&como_json(&cuerpo)),
+            vec!["Sumas del docente".to_string()],
+            "el docente ve sus quizzes y no los heredados: {cuerpo}"
+        );
+
+        // La cuenta educativa que se llama `admin` tampoco lo hereda.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "GET",
+            "/api/profesor/quizzes",
+            Some(&heredado),
+            None,
+        )
+        .await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "lista de la cuenta heredada: {cuerpo}"
+        );
+        assert!(
+            titulos(&como_json(&cuerpo)).is_empty(),
+            "un nombre no transfiere la propiedad: {cuerpo}"
+        );
+
+        // El admin del dispositivo si lo ve: lo que el admin puede hacer no cambia.
+        let (estado, cuerpo) =
+            pedir(&router, "GET", "/api/profesor/quizzes", Some(&admin), None).await;
+        assert_eq!(estado, StatusCode::OK, "lista del admin: {cuerpo}");
+        assert!(
+            titulos(&como_json(&cuerpo)).contains(&"Cuestionario heredado".to_string()),
+            "el admin sigue viendo el cuestionario heredado: {cuerpo}"
+        );
+
+        // 2. La nomina del cuestionario heredado: 403 para toda cuenta educativa.
+        let ruta = format!("/api/profesor/quizzes/{ajeno}/participantes");
+        for token in [&profe, &heredado] {
+            let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(token), None).await;
+            assert_eq!(
+                estado,
+                StatusCode::FORBIDDEN,
+                "ninguna cuenta educativa lee la nomina ajena: {cuerpo}"
+            );
+        }
+        let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(&admin), None).await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "el admin sigue viendo la nomina: {cuerpo}"
+        );
+
+        // 3. Leer y escribir el cuestionario heredado tampoco se hereda: 404 y la
+        //    fila queda intacta (el admin la sigue operando igual).
+        let ruta = format!("/api/profesor/quizzes/{ajeno}");
+        let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(&heredado), None).await;
+        assert_eq!(estado, StatusCode::NOT_FOUND, "leer ajeno: {cuerpo}");
+        let (estado, cuerpo) = pedir(
+            &router,
+            "PUT",
+            &ruta,
+            Some(&heredado),
+            Some(cuerpo_quiz("Secuestrado")),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::NOT_FOUND, "reescribir ajeno: {cuerpo}");
+        let (estado, cuerpo) = pedir(&router, "DELETE", &ruta, Some(&heredado), None).await;
+        assert_eq!(estado, StatusCode::NOT_FOUND, "borrar ajeno: {cuerpo}");
+        let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(&admin), None).await;
+        assert_eq!(estado, StatusCode::OK, "la fila sigue ahi: {cuerpo}");
+        assert_eq!(
+            como_json(&cuerpo)["titulo"],
+            "Cuestionario heredado",
+            "ni el titulo ni la propiedad cambiaron: {cuerpo}"
+        );
+
+        // 4. PRESERVE: los cuestionarios propios del docente siguen siendo suyos.
+        let ruta = format!("/api/profesor/quizzes/{propio}/participantes");
+        let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(&profe), None).await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "el dueno sigue leyendo su nomina: {cuerpo}"
+        );
+        for token in [&otro, &heredado] {
+            let (estado, cuerpo) = pedir(&router, "GET", &ruta, Some(token), None).await;
+            assert_eq!(
+                estado,
+                StatusCode::FORBIDDEN,
+                "el quiz de un docente no es de otro: {cuerpo}"
+            );
+        }
+        let ruta = format!("/api/profesor/quizzes/{propio}");
+        let (estado, cuerpo) = pedir(
+            &router,
+            "PUT",
+            &ruta,
+            Some(&profe),
+            Some(cuerpo_quiz("Sumas del docente (editado)")),
+        )
+        .await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "el dueno sigue editando lo suyo: {cuerpo}"
+        );
+        assert_eq!(
+            como_json(&cuerpo)["titulo"],
+            "Sumas del docente (editado)",
+            "la edicion del dueno se guarda: {cuerpo}"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

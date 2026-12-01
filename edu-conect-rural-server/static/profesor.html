@@ -332,6 +332,16 @@
     border: 1px solid #cfe4ec; border-radius: var(--radius-sm);
     color: #2b5a6b; font-size: .85rem; line-height: 1.55;
   }
+  /* Aviso de clave puesta por otra persona (A7.2, decisión L1: sólo se avisa;
+     el servidor no bloquea). No es un aviso pasajero: se queda a la vista
+     hasta que la contraseña se cambia de verdad. */
+  .clave-temporal-box {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; flex-wrap: wrap;
+    margin-bottom: 20px;
+    background: #fff7ed; border-color: #fed7aa; color: #9a3412;
+  }
+  .clave-temporal-box p { margin: 0; font-weight: 700; }
   .checkbox-label {
     display: flex; align-items: center; gap: 8px;
     font-size: .82rem; font-weight: 700; color: var(--gray-700);
@@ -490,6 +500,14 @@
       <span class="badge badge-sage" id="session-user">Docente</span>
       <button class="btn btn-secondary btn-sm" id="logout-btn" type="button">Cerrar sesión</button>
     </div>
+  </div>
+
+  <!-- A7.2: la clave vigente la puso otra persona (reset del admin del
+       dispositivo o clave de emergencia). Nace oculta y se queda a la vista
+       hasta que el docente cambia su contraseña. -->
+  <div class="notice-box clave-temporal-box" id="aviso-clave-temporal" role="alert" style="display:none">
+    <p id="aviso-clave-temporal-texto"></p>
+    <button class="btn btn-primary btn-sm" id="aviso-clave-temporal-ir" type="button">Cambiar mi contraseña ahora</button>
   </div>
 
   <!-- TABS -->
@@ -740,6 +758,11 @@
   // valores se borran junto con ella.
   var MODO_KEY = 'educonect_profesor_modo';  // 'cuenta' (/api/login) | 'admin' (/admin/login)
   var ROL_KEY = 'educonect_profesor_rol';    // 'docente' | 'admin' | 'estudiante' (rechazado)
+  // A7.2: el login trae `debe_cambiar_password` cuando la clave vigente la puso
+  // otra persona (reset del admin del dispositivo o clave de emergencia). Se
+  // recuerda sólo el sí/no —nunca la clave— para que el aviso siga a la vista
+  // tras recargar la página, hasta que la contraseña se cambie de verdad.
+  var CLAVE_TEMPORAL_KEY = 'educonect_profesor_clave_temporal';  // '1' mientras esté pendiente
   var MSG_SIN_PERFIL = 'Esta sesión es del administrador del dispositivo y no tiene perfil editable; el perfil es para cuentas de docente.';
   var MSG_SESION_VENCIDA = 'Tu sesión venció. Ingresa nuevamente.';
 
@@ -824,6 +847,9 @@
     sessionStorage.removeItem(NOMBRE_DOCENTE_KEY);
     sessionStorage.removeItem(MODO_KEY);
     sessionStorage.removeItem(ROL_KEY);
+    // Cerrar sesión apaga el aviso de clave temporal: es de esta sesión.
+    sessionStorage.removeItem(CLAVE_TEMPORAL_KEY);
+    mostrarAvisoClaveTemporal(false);
     limpiarClavesEnPantalla();
     // El formulario vuelve a su caso normal: cuenta de docente.
     var casilla = document.getElementById('login-modo-admin');
@@ -844,6 +870,10 @@
     cargarEstudiantes();
     cargarCuentas();
     iniciarPerfilDocente();
+    // A7.2: si la clave vigente la puso otra persona, el aviso y el formulario
+    // de cambio quedan a un paso; la marca se leyó en el login o, al recargar,
+    // de la sesión.
+    aplicarAvisoClaveTemporal();
   }
 
   document.getElementById('login-form').addEventListener('submit', function(e) {
@@ -882,6 +912,8 @@
       sessionStorage.setItem('educonect_profesor_usuario', data.usuario);
       sessionStorage.setItem(MODO_KEY, modo);
       sessionStorage.setItem(ROL_KEY, rol);
+      // Sólo la vía `cuenta` trae la marca; se guarda antes de abrir el panel.
+      marcarClaveTemporal(requiereCambioDeClave(modo, data));
       campoClave.value = '';
       iniciarPanel(data.usuario);
     }).catch(function(err) {
@@ -921,37 +953,49 @@
     'cuentas-docentes': document.getElementById('tab-cuentas-docentes'),
   };
 
+  /* Una sola salida para «mostrar la pestaña X»: el clic del humano y el aviso
+     de clave temporal (A7.2) abren la pestaña por el mismo camino, sin una
+     segunda copia de la lógica de `active` y `aria-selected`. */
+  function activarTab(tab) {
+    var contenido = tabContents[tab];
+    if (!contenido) return false;
+    var elegido = null;
+    tabBtns.forEach(function(b) {
+      if (b.dataset.tab === tab) elegido = b;
+      b.classList.remove('active');
+      b.setAttribute('aria-selected', 'false');
+    });
+    if (!elegido) return false;
+    elegido.classList.add('active');
+    elegido.setAttribute('aria-selected', 'true');
+    // Show content
+    Object.keys(tabContents).forEach(function(key) {
+      var panel = tabContents[key];
+      if (panel) panel.classList.remove('active');
+    });
+    contenido.classList.add('active');
+    // Lazy load data
+    if (tab === 'dashboard' && !document.getElementById('stats-grid').childElementCount) {
+      cargarDashboard();
+    }
+    if (tab === 'progreso' && !document.getElementById('progreso-table').childElementCount) {
+      cargarProgresoGeneral();
+    }
+    if (tab === 'estudiantes' && !document.getElementById('cuentas-table').childElementCount) {
+      cargarCuentas();
+    }
+    if (tab === 'perfil') {
+      iniciarPerfilDocente();
+    }
+    if (tab === 'cuentas-docentes' && !document.getElementById('docentes-table').childElementCount) {
+      cargarDocentes();
+    }
+    return true;
+  }
+
   tabBtns.forEach(function(btn) {
     btn.addEventListener('click', function() {
-      const tab = btn.dataset.tab;
-      // Update tabs
-      tabBtns.forEach(function(b) {
-        b.classList.remove('active');
-        b.setAttribute('aria-selected', 'false');
-      });
-      btn.classList.add('active');
-      btn.setAttribute('aria-selected', 'true');
-      // Show content
-      Object.keys(tabContents).forEach(function(key) {
-        tabContents[key].classList.remove('active');
-      });
-      tabContents[tab].classList.add('active');
-      // Lazy load data
-      if (tab === 'dashboard' && !document.getElementById('stats-grid').childElementCount) {
-        cargarDashboard();
-      }
-      if (tab === 'progreso' && !document.getElementById('progreso-table').childElementCount) {
-        cargarProgresoGeneral();
-      }
-      if (tab === 'estudiantes' && !document.getElementById('cuentas-table').childElementCount) {
-        cargarCuentas();
-      }
-      if (tab === 'perfil') {
-        iniciarPerfilDocente();
-      }
-      if (tab === 'cuentas-docentes' && !document.getElementById('docentes-table').childElementCount) {
-        cargarDocentes();
-      }
+      activarTab(btn.dataset.tab);
     });
   });
 
@@ -1553,6 +1597,70 @@
     return sinPerfil;
   }
 
+  /* ---------- AVISO DE CLAVE PUESTA POR OTRA PERSONA (A7.2) ----------
+     `POST /api/login` devuelve `debe_cambiar_password` cuando la clave vigente
+     la escribió otra persona: el reset del admin del dispositivo o la clave de
+     emergencia de un estudiante. Decisión humana L1: el servidor NO bloquea
+     nada por esa marca, así que la única mitad que existe es este aviso, y por
+     eso no puede ser un aviso pasajero: se queda a la vista hasta que la
+     contraseña se cambia de verdad.
+
+     Sólo la vía `cuenta` (`/api/login`) lo devuelve: `/admin/login` no tiene
+     fila en `usuarios` ni perfil editable (S9). La marca se recuerda como
+     sí/no en la sesión; la contraseña no se guarda nunca. */
+  var MSG_CLAVE_TEMPORAL = 'Tu contraseña la estableció otra persona. Cámbiala ahora.';
+
+  function requiereCambioDeClave(modo, datos) {
+    if (modo !== 'cuenta') return false;
+    return !!(datos && datos.debe_cambiar_password === true);
+  }
+
+  function claveTemporalPendiente() {
+    return sessionStorage.getItem(CLAVE_TEMPORAL_KEY) === '1';
+  }
+
+  function marcarClaveTemporal(pendiente) {
+    if (pendiente) sessionStorage.setItem(CLAVE_TEMPORAL_KEY, '1');
+    else sessionStorage.removeItem(CLAVE_TEMPORAL_KEY);
+    return !!pendiente;
+  }
+
+  function mostrarAvisoClaveTemporal(visible) {
+    var caja = document.getElementById('aviso-clave-temporal');
+    if (!caja) return;
+    if (visible) {
+      // El texto entra al mostrarlo: la caja es `role="alert"` y así el lector
+      // de pantalla lo anuncia, igual que las demás cajas del panel.
+      var texto = document.getElementById('aviso-clave-temporal-texto');
+      if (texto) texto.textContent = MSG_CLAVE_TEMPORAL;
+    }
+    caja.style.display = visible ? 'block' : 'none';
+  }
+
+  /* La contraseña ya se cambió (o la sesión se cerró): la marca deja de aplicar. */
+  function olvidarClaveTemporal() {
+    sessionStorage.removeItem(CLAVE_TEMPORAL_KEY);
+    mostrarAvisoClaveTemporal(false);
+  }
+
+  /* Abrir «Mi perfil» y dejar el cursor en el formulario de contraseña que ya
+     existe: el cambio queda a un paso. La sesión del admin del dispositivo no
+     tiene ese formulario. */
+  function abrirCambioDeClave() {
+    if (sesionSinPerfil()) return false;
+    if (!activarTab('perfil')) return false;
+    var campo = document.getElementById('perfil-clave-actual');
+    if (campo && campo.focus) campo.focus();
+    return true;
+  }
+
+  function aplicarAvisoClaveTemporal() {
+    var pendiente = claveTemporalPendiente();
+    mostrarAvisoClaveTemporal(pendiente);
+    if (pendiente) abrirCambioDeClave();
+    return pendiente;
+  }
+
   function iniciarPerfilDocente() {
     if (aplicarPerfilSegunSesion()) return;  // admin del dispositivo: sin perfil
     var usuario = sessionStorage.getItem('educonect_profesor_usuario') || '';
@@ -1638,6 +1746,8 @@
       return null;
     }).then(function() {
       limpiarClavesEnPantalla();
+      // A7.2: el cambio propio apaga la marca y con ella el aviso del panel.
+      olvidarClaveTemporal();
       mostrarAvisoPerfil('perfil-clave-aviso', 'Contraseña cambiada. La próxima vez entra con la nueva.');
     }).catch(function(e) {
       limpiarClavesEnPantalla();
@@ -1654,6 +1764,8 @@
     if (guardar) guardar.addEventListener('click', guardarPerfilDocente);
     var cambiar = document.getElementById('perfil-clave-guardar');
     if (cambiar) cambiar.addEventListener('click', cambiarClaveDocente);
+    var irAClave = document.getElementById('aviso-clave-temporal-ir');
+    if (irAClave) irAClave.addEventListener('click', abrirCambioDeClave);
     ['perfil-clave-actual', 'perfil-clave-nueva', 'perfil-clave-repetir'].forEach(function(id) {
       var campo = document.getElementById(id);
       if (!campo) return;

@@ -56,6 +56,10 @@ struct AppState {
     /// `/api/login`, eje **dispositivo** (T18/S16): `MAX_INTENTOS_DISPOSITIVO`
     /// por ventana y por IP.
     login_limiter_dispositivo: std::sync::Arc<RateLimiter>,
+    /// `POST /api/usuarios`, auto-registro (A7.3): `MAX_REGISTROS_POR_IP` altas
+    /// por ventana y por IP. Eje **propio**: no comparte presupuesto con
+    /// `/api/login` ni con `/admin/login`.
+    registro_limiter_ip: std::sync::Arc<RateLimiter>,
     /// Dirección LAN normalizada (`PUBLIC_BASE_URL`) o `None`.
     public_base_url: Option<String>,
     /// Dirección de escucha configurada (p. ej. `0.0.0.0:8080`).
@@ -132,9 +136,13 @@ fn error_response(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json
 /// El mismo texto para `/admin/login` y `/api/login`: el motivo del 429 no
 /// cambia según quién esté intentando entrar (T11). En `/api/login` tampoco
 /// cambia según cuál de los dos ejes deniegue —cuenta o dispositivo— (T18).
+/// El auto-registro (A7.3) también lo reutiliza: la acción que pide el texto es
+/// la misma —esperar un minuto y volver— y la ventana también es de un minuto,
+/// así que no hay motivo para tener dos frases para el mismo 429.
 const MSG_DEMASIADOS_INTENTOS: &str = "Demasiados intentos. Espera 1 minuto y vuelve a intentar.";
 
-/// Ventana de los dos ejes del límite de `/api/login` (T18/S16), en segundos.
+/// Ventana de los limitadores de intentos —login (T18/S16) y auto-registro
+/// (A7.3)—, en segundos.
 const VENTANA_LIMITE_SEGS: u64 = 60;
 /// Eje **cuenta** de `/api/login` (T18/S16): 5 intentos por ventana y por
 /// `usuario` normalizado. Es la regla del humano: un alumno que se equivoca
@@ -145,6 +153,15 @@ const MAX_INTENTOS_CUENTA: usize = 5;
 /// más alto para que un aula que comparte una tablet pueda entrar completa, y
 /// sigue protegiendo al servidor de la fuerza bruta repartida entre cuentas.
 const MAX_INTENTOS_DISPOSITIVO: usize = 20;
+
+/// Auto-registro (`POST /api/usuarios`, A7.3): `MAX_REGISTROS_POR_IP` altas por
+/// ventana y por IP.
+///
+/// Un aula rural comparte una sola tablet: el primer día treinta alumnos se
+/// registran seguidos con el docente al lado. Veinte altas por minuto dejan
+/// entrar al grupo sin bloquearlo —las que sobran esperan a que corra la
+/// ventana— y a la vez cortan el alta en masa de un script.
+const MAX_REGISTROS_POR_IP: usize = 20;
 
 fn map_db_error(err: DbError) -> (StatusCode, Json<ApiError>) {
     match &err {
@@ -388,6 +405,10 @@ async fn main() {
         )),
         login_limiter_dispositivo: std::sync::Arc::new(RateLimiter::new(
             MAX_INTENTOS_DISPOSITIVO,
+            VENTANA_LIMITE_SEGS,
+        )),
+        registro_limiter_ip: std::sync::Arc::new(RateLimiter::new(
+            MAX_REGISTROS_POR_IP,
             VENTANA_LIMITE_SEGS,
         )),
         public_base_url,
@@ -1766,13 +1787,26 @@ async fn generar_thumbnails_lote(
 /// El rol lo fija la ruta, nunca el cuerpo: `estudiante` y `creado_por = NULL`
 /// (se registró solo). Un docente crea estudiantes por la ruta del profesor.
 ///
-/// Sin limitador **a propósito**: T11 limita sólo el login. Poner un límite al
-/// auto-registro es una decisión aparte (un aula entera se registra desde la
-/// misma IP de la escuela y el límite la dejaría fuera).
+/// A7.3 — limitador propio por IP: `MAX_REGISTROS_POR_IP` altas por ventana.
+/// Es un eje **separado** de los dos de `/api/login` y del de `/admin/login`:
+/// el aula que se registra no gasta cupo de login, ni al revés. Cada alta
+/// consume cupo aunque la validación después la rechace —igual que un intento
+/// fallido de login—, y el 429 llega antes de tocar la base, así que el alta
+/// denegada no crea ninguna fila.
 async fn registrar_estudiante(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(payload): Json<NuevoUsuario>,
 ) -> Result<(StatusCode, Json<Usuario>), (StatusCode, Json<ApiError>)> {
+    let ip = addr.ip().to_string();
+    if !state.registro_limiter_ip.check(&ip).await {
+        tracing::warn!(
+            "Rate limit de auto-registro excedido para IP {} en /api/usuarios",
+            ip
+        );
+        return Err(err_429(MSG_DEMASIADOS_INTENTOS));
+    }
+
     state
         .db
         .crear_usuario(&payload, Rol::Estudiante, None)
@@ -2930,6 +2964,10 @@ impl AppState {
             )),
             login_limiter_dispositivo: std::sync::Arc::new(RateLimiter::new(
                 MAX_INTENTOS_DISPOSITIVO,
+                VENTANA_LIMITE_SEGS,
+            )),
+            registro_limiter_ip: std::sync::Arc::new(RateLimiter::new(
+                MAX_REGISTROS_POR_IP,
                 VENTANA_LIMITE_SEGS,
             )),
             public_base_url: None,
@@ -6033,11 +6071,15 @@ mod http_login_limite {
         serde_json::from_str(cuerpo).unwrap_or_else(|e| panic!("JSON invalido: {cuerpo} ({e})"))
     }
 
-    /// Auto-registro de un alumno (S3) sin entrar: el alta no está limitada a propósito.
+    /// Auto-registro de un alumno (S3) sin entrar.
+    ///
+    /// Sale de una IP única: el alta tiene su propio limitador por IP (A7.3) y
+    /// este helper lo usa como máximo una vez por test.
     async fn registrar(router: &Router, usuario: &str, nombre: &str, clave: &str) {
         let peticion = Request::builder()
             .method("POST")
             .uri("/api/usuarios")
+            .extension(ConnectInfo(ip_de_prueba()))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 serde_json::json!({
@@ -6329,6 +6371,198 @@ mod http_login_limite {
             StatusCode::OK,
             "el limitador de /admin/login no consume el del eje dispositivo: {cuerpo}"
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+// ══════════════════════════════════════════════
+//  Tests HTTP del límite de `POST /api/usuarios` (A7.3)
+//
+//  El auto-registro tiene un limitador propio, por IP (20 altas por minuto),
+//  independiente de los dos ejes de `/api/login` y del de `/admin/login`.
+// ══════════════════════════════════════════════
+
+#[cfg(all(test, not(feature = "zim")))]
+mod http_registro_limite {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use tower::ServiceExt;
+
+    /// Mismo texto que devuelven `/api/login` y `/admin/login` al exceder el límite.
+    const MSG_LIMITE: &str = "Demasiados intentos. Espera 1 minuto y vuelve a intentar.";
+    /// Contraseña de todos los alumnos que da de alta este módulo.
+    const CLAVE: &str = "clave-nino";
+    /// A7.3: 20 altas por minuto y por IP.
+    const LIMITE_REGISTRO: usize = 20;
+
+    async fn responder(router: &Router, peticion: Request<Body>) -> (StatusCode, String) {
+        let respuesta = router
+            .clone()
+            .oneshot(peticion)
+            .await
+            .expect("el router debe responder");
+        let estado = respuesta.status();
+        let bytes = axum::body::to_bytes(respuesta.into_body(), usize::MAX)
+            .await
+            .expect("cuerpo legible");
+        (estado, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Auto-registro de un alumno desde una IP concreta: (estado, cuerpo crudo).
+    async fn registrar_en(router: &Router, ip: &str, usuario: &str) -> (StatusCode, String) {
+        let peticion = Request::builder()
+            .method("POST")
+            .uri("/api/usuarios")
+            .extension(ConnectInfo(ip.parse::<SocketAddr>().expect("IP de test")))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "usuario": usuario, "nombre": "Alumno del aula", "password": CLAVE
+                })
+                .to_string(),
+            ))
+            .expect("peticion HTTP construible");
+        responder(router, peticion).await
+    }
+
+    /// Login de alumno contra `/api/login` desde una IP concreta.
+    async fn login_en(router: &Router, ip: &str, usuario: &str) -> (StatusCode, String) {
+        let peticion = Request::builder()
+            .method("POST")
+            .uri("/api/login")
+            .extension(ConnectInfo(ip.parse::<SocketAddr>().expect("IP de test")))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "usuario": usuario, "password": CLAVE }).to_string(),
+            ))
+            .expect("peticion HTTP construible");
+        responder(router, peticion).await
+    }
+
+    fn como_json(cuerpo: &str) -> serde_json::Value {
+        serde_json::from_str(cuerpo).unwrap_or_else(|e| panic!("JSON invalido: {cuerpo} ({e})"))
+    }
+
+    /// Filas de `usuarios` en el nodo: un alta rechazada no puede dejar ninguna.
+    fn filas_usuarios(db: &Database) -> i64 {
+        db.conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM usuarios", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Gasta el resto del cupo de `ip` hasta dejarlo en el techo.
+    ///
+    /// `ya_gastadas` son las altas que el test hizo antes desde la misma IP.
+    async fn agotar_cupo(router: &Router, ip: &str, ya_gastadas: usize) {
+        let restantes = LIMITE_REGISTRO - ya_gastadas;
+        for n in 1..=restantes {
+            let (estado, cuerpo) = registrar_en(router, ip, &format!("alumno{n:02}")).await;
+            assert_eq!(
+                estado,
+                StatusCode::CREATED,
+                "alta {n} de {restantes} dentro del techo: {cuerpo}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn el_registro_21_desde_la_misma_ip_es_429_y_no_crea_cuenta() {
+        // A7.3: un aula entera se registra desde una tablet (una IP). Las 20
+        // primeras altas pasan; la 21 no crea fila, y la cuenta rechazada no
+        // existe: el límite corta el alta, no sólo la respuesta.
+        let (state, dir) = AppState::for_test("registro-limite-ip");
+        let db = state.db.clone();
+        let router = app(state);
+        const IP: &str = "10.43.0.1:5555";
+
+        agotar_cupo(&router, IP, 0).await;
+        assert_eq!(filas_usuarios(&db), LIMITE_REGISTRO as i64);
+
+        let (estado, cuerpo) = registrar_en(&router, IP, "alumno21").await;
+        assert_eq!(
+            estado,
+            StatusCode::TOO_MANY_REQUESTS,
+            "el alta 21 desde la misma IP debe ser 429: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["error"], MSG_LIMITE, "{cuerpo}");
+        assert_eq!(
+            filas_usuarios(&db),
+            LIMITE_REGISTRO as i64,
+            "el 429 no puede dejar una fila en usuarios"
+        );
+
+        // La cuenta rechazada no existe: no puede entrar ni con su clave.
+        let (estado, cuerpo) = login_en(&router, IP, "alumno21").await;
+        assert_eq!(
+            estado,
+            StatusCode::UNAUTHORIZED,
+            "alumno21 nunca se creó, así que no puede entrar: {cuerpo}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn el_registro_21_desde_otra_ip_sigue_entrando() {
+        // A7.3: el 429 es de la IP, no del nodo. Una segunda tablet registra a
+        // su propio grupo sin heredar el bloqueo de la primera.
+        let (state, dir) = AppState::for_test("registro-limite-otra-ip");
+        let db = state.db.clone();
+        let router = app(state);
+        const IP: &str = "10.43.1.1:5555";
+        const OTRA_IP: &str = "10.43.1.2:5555";
+
+        agotar_cupo(&router, IP, 0).await;
+        let (estado, cuerpo) = registrar_en(&router, IP, "alumno21").await;
+        assert_eq!(
+            estado,
+            StatusCode::TOO_MANY_REQUESTS,
+            "la IP agotada sigue bloqueada: {cuerpo}"
+        );
+
+        let (estado, cuerpo) = registrar_en(&router, OTRA_IP, "alumno21").await;
+        assert_eq!(
+            estado,
+            StatusCode::CREATED,
+            "la misma alta desde otra IP debe entrar: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["usuario"], "alumno21");
+        assert_eq!(filas_usuarios(&db), LIMITE_REGISTRO as i64 + 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn el_login_sigue_funcionando_con_el_registro_bloqueado() {
+        // A7.3: el cupo del auto-registro es un eje propio. Agotarlo no le
+        // quita a la misma IP el presupuesto de `/api/login`: el alumno que ya
+        // tiene cuenta entra con la tablet que acaba de quedar bloqueada.
+        let (state, dir) = AppState::for_test("registro-limite-login");
+        let router = app(state);
+        const IP: &str = "10.43.2.1:5555";
+
+        let (estado, cuerpo) = registrar_en(&router, IP, "ana").await;
+        assert_eq!(estado, StatusCode::CREATED, "alta de ana: {cuerpo}");
+
+        // 1 alta (ana) + 19 = el techo del aula agotado.
+        agotar_cupo(&router, IP, 1).await;
+        let (estado, cuerpo) = registrar_en(&router, IP, "alumno21").await;
+        assert_eq!(
+            estado,
+            StatusCode::TOO_MANY_REQUESTS,
+            "el registro está bloqueado antes de probar el login: {cuerpo}"
+        );
+
+        let (estado, cuerpo) = login_en(&router, IP, "ana").await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "el login desde la IP con el registro bloqueado sigue entrando: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["usuario"], "ana");
 
         let _ = std::fs::remove_dir_all(dir);
     }

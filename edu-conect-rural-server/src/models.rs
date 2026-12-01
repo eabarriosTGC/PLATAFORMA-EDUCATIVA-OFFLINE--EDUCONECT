@@ -82,11 +82,24 @@ pub struct AuthClaims {
 }
 
 /// Usuario autenticado, inyectado en handlers protegidos.
+///
+/// Lo arma `auth::AuthLayer` en **cada** petición, con la fila `usuarios`
+/// vigente (A3, A5): el rol que autoriza y el `id` que auditan las escrituras
+/// salen de la base, nunca del token. El token sólo aporta `usuario`.
+///
+/// Un handler no vuelve a preguntar por el rol: los ámbitos de `auth::permite`
+/// ya decidieron qué rol atraviesa cada ruta.
 #[derive(Debug, Clone)]
 pub struct AuthUser {
+    /// `sub` del token: la credencial de la sesión.
     pub usuario: String,
-    /// `None` cuando el token no declara rol (admin del dispositivo).
+    /// Rol vigente **en la base**. `None` sólo en la sesión del admin del
+    /// dispositivo, que no tiene fila en `usuarios` y cuyo token no declara rol.
     pub rol: Option<String>,
+    /// `usuarios.id` de la sesión; `None` para el admin del dispositivo.
+    /// Es el actor que se audita en las escrituras (`creado_por`,
+    /// `credencial_actualizada_por`) y el id con el que se guarda un intento.
+    pub id: Option<i64>,
 }
 
 // ── Dominio: Usuarios y roles ─────────────────────────────────────────

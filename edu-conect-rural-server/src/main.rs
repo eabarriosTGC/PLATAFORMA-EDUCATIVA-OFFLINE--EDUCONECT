@@ -443,15 +443,22 @@ fn app(state: AppState) -> Router {
     // El envío de un intento es el **único** endpoint de cuestionarios con
     // sesión obligatoria (S13). Un router de una sola ruta con su propia capa
     // deja el catálogo y el juego (`/api/quizzes`, `/jugar`) público como hoy.
+    //
+    // A5: el ámbito lo declara la ruta. `ResponderActividad` deja pasar al
+    // alumno (persiste su intento) y al admin del dispositivo (califica sin
+    // guardar); un docente no responde actividades.
     let responder_con_sesion: Router<AppState> = Router::new()
         .route(
             "/api/quizzes/{id}/responder",
             post(quiz_estudiante_responder),
         )
-        .layer(auth::AuthLayer::new(state.db.jwt_secret.clone()));
+        .layer(auth::AmbitoLayer::new(auth::Ambito::ResponderActividad))
+        .layer(auth::AuthLayer::new(state.db.clone()));
 
     // El perfil y la credencial propios son de **cualquier** cuenta
-    // autenticada (S8-S10): no hay guardia de rol, sólo de sesión.
+    // autenticada (S8-S10): `CuentaPropia` es la única fila de la matriz que
+    // abre a los tres roles. Una cuenta inactiva ya la rechaza `AuthLayer`
+    // antes de llegar aquí.
     let perfil_con_sesion: Router<AppState> = Router::new()
         .route(
             "/api/usuarios/me",
@@ -461,7 +468,49 @@ fn app(state: AppState) -> Router {
             "/api/usuarios/me/credencial",
             put(usuario_cambiar_credencial),
         )
-        .layer(auth::AuthLayer::new(state.db.jwt_secret.clone()));
+        .layer(auth::AmbitoLayer::new(auth::Ambito::CuentaPropia))
+        .layer(auth::AuthLayer::new(state.db.clone()));
+
+    // A5: el panel docente son dos ámbitos hermanos, cada uno con su guardia.
+    // Se declaran en routers separados y se unen en el nest para que cada ruta
+    // herede la suya y ninguna quede sin guardia por olvido.
+    let banco_de_quizzes: Router<AppState> = Router::new()
+        .route("/quizzes", get(quiz_listar).post(quiz_crear))
+        .route("/quizzes/importar", post(quiz_importar))
+        .route(
+            "/quizzes/{id}",
+            get(quiz_obtener).put(quiz_actualizar).delete(quiz_eliminar),
+        )
+        .route("/quizzes/{id}/publicacion", put(quiz_publicar))
+        .route("/quizzes/{id}/duplicar", post(quiz_duplicar))
+        // Nómina derivada de los intentos (S5). La propiedad de *ese* quiz la
+        // sigue comprobando el handler; el ámbito dice quién puede consultar.
+        .route(
+            "/quizzes/{id}/participantes",
+            get(profesor_participantes_quiz),
+        )
+        .layer(auth::AmbitoLayer::new(auth::Ambito::BancoDeQuizzes))
+        .layer(auth::AuthLayer::new(state.db.clone()));
+
+    let perfil_docente: Router<AppState> = Router::new()
+        .route("/estudiantes", get(profesor_listar_estudiantes))
+        // T8: nómina de estudiantes y búsqueda por usuario o nombre (S11).
+        .route(
+            "/usuarios",
+            get(profesor_listar_usuarios_estudiantes).post(profesor_crear_estudiante),
+        )
+        // T9: contraseña de emergencia. Es sólo un POST: no abre sesión
+        // como el alumno ni emite token (S11).
+        .route(
+            "/usuarios/{id}/credencial-emergencia",
+            post(profesor_credencial_emergencia),
+        )
+        .route("/progreso", get(profesor_progreso_completo))
+        .route("/progreso/{usuario}", get(profesor_progreso_estudiante))
+        .route("/reporte", get(profesor_reporte))
+        .route("/exportar", get(profesor_exportar_csv))
+        .layer(auth::AmbitoLayer::new(auth::Ambito::PerfilDocente))
+        .layer(auth::AuthLayer::new(state.db.clone()));
 
     Router::new()
         // ── Health check (sin auth) ──
@@ -514,34 +563,10 @@ fn app(state: AppState) -> Router {
         .route("/profesor/quizzes", get(|| async { axum::response::Redirect::to("/profesor/quizzes/") }))
         .nest(
             "/api/profesor",
-            Router::new()
-                .route("/estudiantes", get(profesor_listar_estudiantes))
-                // T8: nómina de estudiantes y búsqueda por usuario o nombre (S11).
-                .route(
-                    "/usuarios",
-                    get(profesor_listar_usuarios_estudiantes).post(profesor_crear_estudiante),
-                )
-                // T9: contraseña de emergencia. Es sólo un POST: no abre sesión
-                // como el alumno ni emite token (S11).
-                .route(
-                    "/usuarios/{id}/credencial-emergencia",
-                    post(profesor_credencial_emergencia),
-                )
-                .route("/progreso", get(profesor_progreso_completo))
-                .route("/progreso/{usuario}", get(profesor_progreso_estudiante))
-                .route("/reporte", get(profesor_reporte))
-                .route("/exportar", get(profesor_exportar_csv))
-                .route("/quizzes", get(quiz_listar).post(quiz_crear))
-                .route("/quizzes/importar", post(quiz_importar))
-                .route("/quizzes/{id}", get(quiz_obtener).put(quiz_actualizar).delete(quiz_eliminar))
-                .route("/quizzes/{id}/publicacion", put(quiz_publicar))
-                .route("/quizzes/{id}/duplicar", post(quiz_duplicar))
-                // Nómina derivada de los intentos (S5).
-                .route("/quizzes/{id}/participantes", get(profesor_participantes_quiz))
-                // El estudiante no entra al panel docente: guardia de rol mínima,
-                // dentro de AuthLayer (que ya validó el token).
-                .layer(auth::RolLayer::new(auth::Ambito::Profesor))
-                .layer(auth::AuthLayer::new(state.db.jwt_secret.clone())),
+            // Cada mitad ya trae su `AuthLayer` y su `AmbitoLayer`; el nest sólo
+            // compone los caminos. Un docente y el admin del dispositivo pasan
+            // a los dos; un estudiante, a ninguno.
+            perfil_docente.merge(banco_de_quizzes),
         )
         // ── Admin: `/admin/login` es PÚBLICO; el resto va DENTRO del nest ──
         // `/admin/login` es una ruta **hermana** del nest, registrada en este
@@ -575,11 +600,11 @@ fn app(state: AppState) -> Router {
                         .layer(axum::extract::DefaultBodyLimit::max(100 * 1024 * 1024)),
                 )
                 // T10: TODO `/admin/*` es del admin del dispositivo. La guardia
-                // va en la cabeza del nest, así que cubre también las secciones
-                // que se añadan después: un docente no hereda poderes de admin
-                // por olvidarse de una capa.
-                .layer(auth::RolLayer::new(auth::Ambito::Admin))
-                .layer(auth::AuthLayer::new(state.db.jwt_secret.clone())),
+                // de ámbito va en la cabeza del nest, así que cubre también las
+                // secciones que se añadan después: un docente no hereda poderes
+                // de admin por olvidarse de una capa.
+                .layer(auth::AmbitoLayer::new(auth::Ambito::Administracion))
+                .layer(auth::AuthLayer::new(state.db.clone())),
         )        // ── Wikipedia offline: rutas siempre presentes, handler según feature ──
         .merge(zim_routes)
         // ── PhET simulaciones (coming soon) ──
@@ -1235,27 +1260,16 @@ async fn quiz_estudiante_responder(
     // El admin del dispositivo no vive en `usuarios`: califica (prueba de humo)
     // pero no se le atribuye un intento a nadie. Por eso tampoco le aplica el
     // techo de intentos: no persiste, no gasta nada.
-    let Some((usuario_id, rol)) = state
-        .db
-        .id_y_rol_usuario(&user.usuario)
-        .map_err(map_db_error)?
-    else {
+    //
+    // A5: `Ambito::ResponderActividad` ya dejó pasar sólo a un estudiante o al
+    // admin del dispositivo, así que aquí no se vuelve a preguntar el rol: `id`
+    // es la fila del alumno (`Some`) o no hay fila (`None`, admin).
+    let Some(usuario_id) = user.id else {
         return Ok(Json(respuesta_sin_persistir(
             resultado_segun_visibilidad(&quiz, resultado),
             SIN_CUENTA_DE_ALUMNO,
         )));
     };
-
-    // S13: un intento persistido es evidencia de que **ese estudiante** lo hizo.
-    // Una cuenta docente o admin no produce intentos propios (R3-001).
-    if rol != "estudiante" {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ApiError {
-                error: "Solo los estudiantes pueden responder actividades".into(),
-            }),
-        ));
-    }
 
     // `intentos.total` exige `> 0`: un cuestionario sin preguntas se califica
     // pero no produce un intento guardable.
@@ -1433,30 +1447,11 @@ async fn profesor_participantes_quiz(
         .map_err(map_db_error)?
         .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "Cuestionario no encontrado"))?;
 
-    // S15 / R1-002: el rol se revalida **en la base**, no en el JWT. El token
-    // es una foto del momento del login: una cuenta degradada o revocada sigue
-    // enviando `rol: "docente"` hasta que expire. Mismo criterio que
-    // `quiz_estudiante_responder`.
-    let es_admin = match state
-        .db
-        .id_y_rol_usuario(&user.usuario)
-        .map_err(map_db_error)?
-    {
-        // Sin fila en `usuarios`: es el admin del dispositivo (`sub = "admin"`).
-        // No pertenece a este panel como docente y ve cualquier nómina.
-        None => true,
-        Some((_, rol)) => {
-            // Un alumno nunca lee participantes; una cuenta degradada pierde el
-            // acceso en el acto, sin esperar a que caduque el token.
-            if rol != "docente" {
-                return Err(error_response(
-                    StatusCode::FORBIDDEN,
-                    "Solo los docentes consultan los participantes de una actividad",
-                ));
-            }
-            false
-        }
-    };
+    // A5: el rol lo decidió `Ambito::BancoDeQuizzes` (admin o docente); aquí sólo
+    // queda la propiedad de **este** cuestionario, que no es una regla de rol.
+    // El admin del dispositivo no tiene fila en `usuarios` ni cuestionarios
+    // propios: ve la nómina de cualquiera, como antes.
+    let es_admin = user.rol.is_none();
 
     let reclama = db::propietario_reclamable(&user.usuario, user.rol.as_deref())
         == Some(propietario.as_str());
@@ -1797,8 +1792,11 @@ const MSG_SIN_PERFIL_PROPIO: &str =
 
 /// Guardia de las tres rutas de `/api/usuarios/me*`: exige que la sesión tenga
 /// fila en `usuarios`.
-fn exigir_perfil(db: &Database, usuario: &str) -> Result<(), (StatusCode, Json<ApiError>)> {
-    match db.id_y_rol_usuario(usuario).map_err(map_db_error)? {
+///
+/// No consulta la base: `AuthLayer` ya resolvió la cuenta en esta petición (A3) y
+/// el único caso sin fila es el admin del dispositivo.
+fn exigir_perfil(user: &models::AuthUser) -> Result<(), (StatusCode, Json<ApiError>)> {
+    match user.id {
         Some(_) => Ok(()),
         None => Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -1814,7 +1812,7 @@ async fn usuario_perfil(
     user: models::AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
-    exigir_perfil(&state.db, &user.usuario)?;
+    exigir_perfil(&user)?;
     let perfil = state
         .db
         .perfil_propio(&user.usuario)
@@ -1837,7 +1835,7 @@ async fn usuario_actualizar_perfil(
     State(state): State<AppState>,
     Json(cambios): Json<ActualizarPerfil>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
-    exigir_perfil(&state.db, &user.usuario)?;
+    exigir_perfil(&user)?;
     let usuario = state
         .db
         .actualizar_perfil(&user.usuario, &cambios)
@@ -1858,7 +1856,7 @@ async fn usuario_cambiar_credencial(
     State(state): State<AppState>,
     Json(payload): Json<CambiarCredencial>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
-    exigir_perfil(&state.db, &user.usuario)?;
+    exigir_perfil(&user)?;
     match state
         .db
         .cambiar_credencial_propia(&user.usuario, &payload.actual, &payload.nueva)
@@ -1951,9 +1949,9 @@ async fn admin_crear_docente(
     State(state): State<AppState>,
     Json(payload): Json<NuevoUsuario>,
 ) -> Result<(StatusCode, Json<Usuario>), (StatusCode, Json<ApiError>)> {
-    // `creado_por` solo si el token corresponde a una fila de `usuarios`; un
-    // token de admin no la tiene y queda NULL (no se inventa un id).
-    let creado_por = state.db.id_usuario(&user.usuario).map_err(map_db_error)?;
+    // `creado_por` solo si la sesión tiene fila en `usuarios`; el token del admin
+    // del dispositivo no la tiene y queda NULL (no se inventa un id).
+    let creado_por = user.id;
     state
         .db
         .crear_usuario(&payload, Rol::Docente, creado_por)
@@ -1986,7 +1984,7 @@ async fn admin_reasignar_credencial(
     Path(id): Path<i64>,
     Json(payload): Json<NuevaCredencial>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
-    let actor = state.db.id_usuario(&user.usuario).map_err(map_db_error)?;
+    let actor = user.id;
     state
         .db
         .reasignar_credencial(id, &payload.nueva, actor)
@@ -2005,31 +2003,12 @@ async fn profesor_crear_estudiante(
     State(state): State<AppState>,
     Json(payload): Json<NuevoUsuario>,
 ) -> Result<(StatusCode, Json<Usuario>), (StatusCode, Json<ApiError>)> {
-    let creado_por = state.db.id_usuario(&user.usuario).map_err(map_db_error)?;
+    let creado_por = user.id;
     state
         .db
         .crear_usuario(&payload, Rol::Estudiante, creado_por)
         .map(|u| (StatusCode::CREATED, Json(u)))
         .map_err(map_db_error)
-}
-
-/// Revalida en la base el rol de quien llama a la nómina del docente (T16,
-/// R1-002, S15).
-///
-/// El JWT es una foto del momento del login: una cuenta degradada a estudiante
-/// sigue enviando `rol: "docente"` hasta que expire. Devuelve la fila del
-/// docente, para poder auditarla, o `None` para el admin del dispositivo
-/// (`sub = "admin"`), que no tiene fila en `usuarios`.
-fn actor_docente(
-    db: &Database,
-    usuario: &str,
-    mensaje_sin_permiso: &str,
-) -> Result<Option<i64>, (StatusCode, Json<ApiError>)> {
-    match db.id_y_rol_usuario(usuario).map_err(map_db_error)? {
-        None => Ok(None),
-        Some((id, rol)) if rol != "estudiante" => Ok(Some(id)),
-        Some(_) => Err(error_response(StatusCode::FORBIDDEN, mensaje_sin_permiso)),
-    }
 }
 
 /// Filtro de `GET /api/profesor/usuarios`: ausente, vacío o de espacios = todos.
@@ -2044,16 +2023,13 @@ struct FiltroUsuarios {
 /// Sólo estudiantes (S4: un alumno es alumno de todos los docentes, así que la
 /// lista no se filtra por docente). `q` busca una subcadena sin distinguir
 /// mayúsculas en `usuario` o en `nombre`. Nunca devuelve el hash.
+///
+/// El rol lo decidió `Ambito::PerfilDocente` (A5); el handler sólo lee.
 async fn profesor_listar_usuarios_estudiantes(
-    user: models::AuthUser,
+    _user: models::AuthUser,
     State(state): State<AppState>,
     Query(filtro): Query<FiltroUsuarios>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
-    actor_docente(
-        &state.db,
-        &user.usuario,
-        "Solo los docentes consultan la lista de estudiantes",
-    )?;
     let estudiantes = state
         .db
         .buscar_estudiantes(filtro.q.as_deref())
@@ -2075,14 +2051,11 @@ async fn profesor_credencial_emergencia(
     Path(id): Path<i64>,
     Json(payload): Json<NuevaCredencial>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
-    let docente = actor_docente(
-        &state.db,
-        &user.usuario,
-        "Solo los docentes establecen contraseñas de emergencia",
-    )?;
+    // `Ambito::PerfilDocente` ya decidió el rol (A5); `id` es la fila del actor,
+    // o `None` para el admin del dispositivo, que queda auditado como tal.
     state
         .db
-        .credencial_de_emergencia(id, &payload.nueva, docente)
+        .credencial_de_emergencia(id, &payload.nueva, user.id)
         .map_err(map_db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3712,7 +3685,11 @@ mod http_usuarios {
         assert_eq!(creado["grado"], "3°");
         assert_eq!(creado["idioma"], "wayuunaiki");
 
-        let id_profe = db.id_usuario("profe").unwrap().expect("fila del docente");
+        let id_profe = db
+            .cuenta_de_sesion("profe")
+            .unwrap()
+            .expect("fila del docente")
+            .id;
         let creado_por: Option<i64> = {
             let conn = db.conn().unwrap();
             conn.query_row(
@@ -3864,7 +3841,7 @@ mod http_usuarios {
         assert_eq!(grado.as_deref(), Some("6°"));
         assert_eq!(idioma.as_deref(), Some("wayuunaiki"));
         assert!(
-            db.id_usuario("ana.robada").unwrap().is_none(),
+            db.cuenta_de_sesion("ana.robada").unwrap().is_none(),
             "el `usuario` del cuerpo no crea ni renombra cuentas"
         );
 
@@ -6349,6 +6326,562 @@ mod http_login_limite {
             StatusCode::OK,
             "el limitador de /admin/login no consume el del eje dispositivo: {cuerpo}"
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+// ══════════════════════════════════════════════
+//  Tests HTTP de autorización por petición (A3, A5)
+//
+//  El token es una foto del momento del login; la fila `usuarios` es la verdad.
+//  Una cuenta desactivada o degradada pierde el acceso con el token que ya
+//  tiene, y el rol que autoriza es siempre el de la base.
+// ══════════════════════════════════════════════
+
+#[cfg(all(test, not(feature = "zim")))]
+mod http_autorizacion {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use tower::ServiceExt;
+
+    /// Contraseña de todas las cuentas educativas del módulo.
+    const CLAVE: &str = "clave-de-prueba";
+    /// Texto exacto del rechazo por cuenta inactiva (A3).
+    const MSG_INACTIVA: &str =
+        "Tu cuenta está inactiva: consulta con tu docente o con el administrador del nodo";
+    /// Texto exacto de la guardia de ámbitos (A5).
+    const MSG_403: &str = "Este rol no tiene acceso a esta sección";
+
+    /// Ejercita el router real: (estado, cuerpo crudo).
+    async fn pedir(
+        router: &Router,
+        metodo: &str,
+        uri: &str,
+        token: Option<&str>,
+        cuerpo: Option<serde_json::Value>,
+    ) -> (StatusCode, String) {
+        let mut builder = Request::builder()
+            .method(metodo)
+            .uri(uri)
+            // Cada petición sale de una IP distinta: los límites de login no
+            // deben intervenir en lo que prueba este módulo.
+            .extension(ConnectInfo(ip_de_prueba()))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(t) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        let request = match cuerpo {
+            Some(json) => builder.body(Body::from(json.to_string())),
+            None => builder.body(Body::empty()),
+        }
+        .expect("peticion HTTP construible");
+
+        let respuesta = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("el router debe responder");
+        let estado = respuesta.status();
+        let bytes = axum::body::to_bytes(respuesta.into_body(), usize::MAX)
+            .await
+            .expect("cuerpo legible");
+        (estado, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn como_json(cuerpo: &str) -> serde_json::Value {
+        serde_json::from_str(cuerpo).unwrap_or_else(|e| panic!("JSON invalido: {cuerpo} ({e})"))
+    }
+
+    /// Token del admin del dispositivo, como lo emite `/admin/login` (sin rol).
+    fn token_admin(state: &AppState) -> String {
+        auth::create_token("admin", &state.db.jwt_secret).expect("token de admin")
+    }
+
+    /// Autentica una cuenta existente y devuelve su token.
+    async fn entrar(router: &Router, usuario: &str) -> String {
+        let (estado, cuerpo) = pedir(
+            router,
+            "POST",
+            "/api/login",
+            None,
+            Some(serde_json::json!({ "usuario": usuario, "password": CLAVE })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "login de {usuario}: {cuerpo}");
+        como_json(&cuerpo)["token"]
+            .as_str()
+            .expect("token en la respuesta de login")
+            .to_string()
+    }
+
+    /// Alta de un docente por el admin (S1) y su token.
+    async fn alta_docente(router: &Router, admin: &str, usuario: &str) -> String {
+        let (estado, cuerpo) = pedir(
+            router,
+            "POST",
+            "/admin/usuarios",
+            Some(admin),
+            Some(serde_json::json!({
+                "usuario": usuario, "nombre": "Profe Uno", "password": CLAVE
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "alta de {usuario}: {cuerpo}");
+        entrar(router, usuario).await
+    }
+
+    /// Auto-registro de un estudiante (S3) y su token.
+    async fn alta_estudiante(router: &Router, usuario: &str) -> String {
+        let (estado, cuerpo) = pedir(
+            router,
+            "POST",
+            "/api/usuarios",
+            None,
+            Some(serde_json::json!({
+                "usuario": usuario, "nombre": "Ana Perez", "password": CLAVE, "grado": "5°"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "alta de {usuario}: {cuerpo}");
+        entrar(router, usuario).await
+    }
+
+    /// Crea y publica un cuestionario; devuelve su id.
+    async fn quiz_publicado(router: &Router, token: &str, titulo: &str) -> i64 {
+        let (estado, cuerpo) = pedir(
+            router,
+            "POST",
+            "/api/profesor/quizzes",
+            Some(token),
+            Some(serde_json::json!({
+                "titulo": titulo,
+                "descripcion": "Practica de sumas",
+                "tema": "Matematicas",
+                "intentos_permitidos": null,
+                "mostrar_respuestas": true,
+                "preguntas": [{
+                    "type": "choice",
+                    "text": "2 + 2",
+                    "options": ["3", "4"],
+                    "answer": 1,
+                    "time": 20
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "crear quiz: {cuerpo}");
+        let id = como_json(&cuerpo)["id"].as_i64().expect("id del quiz");
+
+        let (estado, cuerpo) = pedir(
+            router,
+            "PUT",
+            &format!("/api/profesor/quizzes/{id}/publicacion"),
+            Some(token),
+            Some(serde_json::json!({ "publicado": true })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "publicar quiz: {cuerpo}");
+        id
+    }
+
+    /// Entrega correcta de `quiz_publicado`.
+    fn entrega() -> serde_json::Value {
+        serde_json::json!({ "respuestas": [1] })
+    }
+
+    fn filas_intentos(db: &Database) -> i64 {
+        db.conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM intentos", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Baja (o alta) de una cuenta directamente en la base: el escenario del
+    /// defecto es que la cuenta cambia **después** de emitido el token.
+    fn cambiar_estado(db: &Database, usuario: &str, estado: &str) {
+        let filas = db
+            .conn()
+            .unwrap()
+            .execute(
+                "UPDATE usuarios SET estado = ?1 WHERE usuario = ?2",
+                rusqlite::params![estado, usuario],
+            )
+            .unwrap();
+        assert_eq!(filas, 1, "la cuenta {usuario} debe existir para cambiarla");
+    }
+
+    fn cambiar_rol(db: &Database, usuario: &str, rol: &str) {
+        let filas = db
+            .conn()
+            .unwrap()
+            .execute(
+                "UPDATE usuarios SET rol = ?1 WHERE usuario = ?2",
+                rusqlite::params![rol, usuario],
+            )
+            .unwrap();
+        assert_eq!(filas, 1, "la cuenta {usuario} debe existir para cambiarla");
+    }
+
+    #[tokio::test]
+    async fn docente_desactivado_pierde_el_acceso_con_el_token_vigente() {
+        // A3, el defecto reportado: el estado se miraba solo en el login, así
+        // que una cuenta dada de baja conservaba el panel durante las 24 h del
+        // token. Ahora se resuelve en cada petición.
+        let (state, dir) = AppState::for_test("auth-desactivado-docente");
+        let db = state.db.clone();
+        let secret = state.db.jwt_secret.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let profe = alta_docente(&router, &admin, "profe").await;
+        // Con la cuenta activa el docente trabaja con normalidad.
+        let id = quiz_publicado(&router, &profe, "Sumas del docente").await;
+        let (estado, cuerpo) = pedir(
+            &router,
+            "GET",
+            "/api/profesor/estudiantes",
+            Some(&profe),
+            None,
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "docente activo: {cuerpo}");
+
+        cambiar_estado(&db, "profe", "inactivo");
+
+        // El token sigue diciendo `docente` y sigue siendo válido: lo que cambió
+        // es la fila `usuarios`. Por eso el rechazo tiene que venir de la base.
+        let claims = auth::decode_token(&profe, &secret).expect("el token se decodifica");
+        assert_eq!(claims.rol.as_deref(), Some("docente"));
+
+        let rutas = [
+            ("GET", "/api/profesor/estudiantes".to_string(), None),
+            ("GET", "/api/usuarios/me".to_string(), None),
+            ("GET", "/api/profesor/quizzes".to_string(), None),
+            (
+                "GET",
+                format!("/api/profesor/quizzes/{id}/participantes"),
+                None,
+            ),
+            (
+                "PUT",
+                "/api/usuarios/me/credencial".to_string(),
+                Some(serde_json::json!({
+                    "actual": CLAVE, "nueva": "otra-clave-larga-1234"
+                })),
+            ),
+        ];
+        for (metodo, uri, cuerpo_enviado) in rutas {
+            let (estado, cuerpo) = pedir(&router, metodo, &uri, Some(&profe), cuerpo_enviado).await;
+            assert_eq!(
+                estado,
+                StatusCode::FORBIDDEN,
+                "{metodo} {uri} debe cerrarse a una cuenta inactiva: {cuerpo}"
+            );
+            assert_eq!(como_json(&cuerpo)["error"], MSG_INACTIVA, "{uri}: {cuerpo}");
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn estudiante_desactivado_no_entrega_intentos() {
+        // A3 en el ámbito `ResponderActividad`: el intento es evidencia de que
+        // ese alumno lo hizo, así que una cuenta inactiva no produce ninguno.
+        let (state, dir) = AppState::for_test("auth-desactivado-estudiante");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let id = quiz_publicado(&router, &admin, "Sumas de prueba").await;
+        let ana = alta_estudiante(&router, "ana").await;
+        let ruta = format!("/api/quizzes/{id}/responder");
+
+        let (estado, cuerpo) = pedir(&router, "POST", &ruta, Some(&ana), Some(entrega())).await;
+        assert_eq!(estado, StatusCode::OK, "alumna activa: {cuerpo}");
+        assert_eq!(como_json(&cuerpo)["persistido"], true);
+        assert_eq!(filas_intentos(&db), 1);
+
+        cambiar_estado(&db, "ana", "inactivo");
+
+        let (estado, cuerpo) = pedir(&router, "POST", &ruta, Some(&ana), Some(entrega())).await;
+        assert_eq!(
+            estado,
+            StatusCode::FORBIDDEN,
+            "una cuenta inactiva no entrega: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["error"], MSG_INACTIVA);
+        assert_eq!(filas_intentos(&db), 1, "el rechazo no deja intentos");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn el_rol_de_la_base_manda_sobre_el_rol_del_token() {
+        // A5: el rol que autoriza es el de la base. Un docente degradado a
+        // estudiante pierde el panel en el acto, con el token que ya tiene, y
+        // pasa a poder responder como estudiante.
+        let (state, dir) = AppState::for_test("auth-rol-cambiado");
+        let db = state.db.clone();
+        let secret = state.db.jwt_secret.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let profe = alta_docente(&router, &admin, "profe").await;
+        let id = quiz_publicado(&router, &profe, "Sumas del docente").await;
+
+        cambiar_rol(&db, "profe", "estudiante");
+
+        let claims = auth::decode_token(&profe, &secret).expect("el token se decodifica");
+        assert_eq!(
+            claims.rol.as_deref(),
+            Some("docente"),
+            "el token emitido sigue diciendo docente"
+        );
+
+        for uri in [
+            "/api/profesor/estudiantes".to_string(),
+            "/api/profesor/quizzes".to_string(),
+            "/api/profesor/usuarios".to_string(),
+        ] {
+            let (estado, cuerpo) = pedir(&router, "GET", &uri, Some(&profe), None).await;
+            assert_eq!(
+                estado,
+                StatusCode::FORBIDDEN,
+                "{uri} debe cerrarse al rol degradado: {cuerpo}"
+            );
+            assert_eq!(como_json(&cuerpo)["error"], MSG_403, "{uri}: {cuerpo}");
+        }
+
+        // El perfil propio sigue abierto (ámbito `CuentaPropia`) y ya informa el
+        // rol de la base, no el del token.
+        let (estado, cuerpo) = pedir(&router, "GET", "/api/usuarios/me", Some(&profe), None).await;
+        assert_eq!(estado, StatusCode::OK, "perfil propio: {cuerpo}");
+        assert_eq!(como_json(&cuerpo)["usuario"]["rol"], "estudiante");
+
+        // Y ahora sí responde actividades: el mismo token, otro rol.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            &format!("/api/quizzes/{id}/responder"),
+            Some(&profe),
+            Some(entrega()),
+        )
+        .await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "la cuenta degradada responde como estudiante: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["persistido"], true);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn el_admin_del_dispositivo_no_tiene_estado_y_conserva_su_panel() {
+        // El admin del dispositivo no vive en `usuarios`: no hay `estado` que
+        // mirar y ninguna cuenta educativa ocupa su lugar, ni la que se llama
+        // `admin` (A6) ni una dada de baja.
+        let (state, dir) = AppState::for_test("auth-admin-sin-estado");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        // Una cuenta educativa con el mismo `usuario` que el admin y, encima,
+        // inactiva: si la sesión se resolviera por nombre, el admin perdería todo.
+        db.conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO usuarios (usuario, nombre, rol, credencial_hash, estado) \
+                 VALUES ('admin', 'Docente heredado', 'docente', ?1, 'inactivo')",
+                rusqlite::params![bcrypt::hash(CLAVE, 10).expect("hash de prueba")],
+            )
+            .expect("insertar cuenta heredada");
+        let profe = alta_docente(&router, &admin, "profe").await;
+        cambiar_estado(&db, "profe", "inactivo");
+
+        for uri in [
+            "/admin/dashboard".to_string(),
+            "/admin/usuarios".to_string(),
+            "/api/profesor/quizzes".to_string(),
+            "/api/profesor/estudiantes".to_string(),
+        ] {
+            let (estado, cuerpo) = pedir(&router, "GET", &uri, Some(&admin), None).await;
+            assert_eq!(
+                estado,
+                StatusCode::OK,
+                "{uri} debe seguir abierta al admin del dispositivo: {cuerpo}"
+            );
+        }
+
+        // La escritura del panel tampoco cambia: el admin sigue dando de alta
+        // docentes aunque exista una fila `usuarios` inactiva llamada `admin`.
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/admin/usuarios",
+            Some(&admin),
+            Some(serde_json::json!({
+                "usuario": "profe2", "nombre": "Profe Dos", "password": CLAVE
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "alta del admin: {cuerpo}");
+        assert!(
+            !profe.is_empty(),
+            "el docente dado de baja conserva su token: ese es el escenario"
+        );
+
+        // Sin fila en `usuarios` no hay perfil propio: 400 con su motivo, no 403
+        // (la sesión es válida, lo que no existe es el perfil).
+        let (estado, cuerpo) = pedir(&router, "GET", "/api/usuarios/me", Some(&admin), None).await;
+        assert_eq!(
+            estado,
+            StatusCode::BAD_REQUEST,
+            "el admin no tiene perfil propio: {cuerpo}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn la_matriz_de_ambitos_responde_una_celda_por_rol() {
+        // A5: una sola tabla decide. Una aserción por celda relevante.
+        let (state, dir) = AppState::for_test("auth-matriz");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let profe = alta_docente(&router, &admin, "profe").await;
+        let ana = alta_estudiante(&router, "ana").await;
+        let id = quiz_publicado(&router, &admin, "Sumas de la matriz").await;
+        let responder = format!("/api/quizzes/{id}/responder");
+
+        // Ámbito `CuentaPropia` (`/api/usuarios/me*`): las tres sesiones entran.
+        // El admin del dispositivo entra pero no tiene perfil: 400, no 403.
+        let (estado, cuerpo) = pedir(&router, "GET", "/api/usuarios/me", Some(&admin), None).await;
+        assert_eq!(
+            estado,
+            StatusCode::BAD_REQUEST,
+            "CuentaPropia / admin del dispositivo: {cuerpo}"
+        );
+        for (rol, token) in [("docente", &profe), ("estudiante", &ana)] {
+            let (estado, cuerpo) =
+                pedir(&router, "GET", "/api/usuarios/me", Some(token), None).await;
+            assert_eq!(estado, StatusCode::OK, "CuentaPropia / {rol}: {cuerpo}");
+        }
+
+        // Ámbito `PerfilDocente`: admin y docente sí, estudiante no.
+        for (rol, token, esperado) in [
+            ("admin del dispositivo", &admin, StatusCode::OK),
+            ("docente", &profe, StatusCode::OK),
+            ("estudiante", &ana, StatusCode::FORBIDDEN),
+        ] {
+            let (estado, cuerpo) = pedir(
+                &router,
+                "GET",
+                "/api/profesor/estudiantes",
+                Some(token),
+                None,
+            )
+            .await;
+            assert_eq!(estado, esperado, "PerfilDocente / {rol}: {cuerpo}");
+        }
+
+        // Ámbito `BancoDeQuizzes`: admin y docente sí, estudiante no.
+        for (rol, token, esperado) in [
+            ("admin del dispositivo", &admin, StatusCode::OK),
+            ("docente", &profe, StatusCode::OK),
+            ("estudiante", &ana, StatusCode::FORBIDDEN),
+        ] {
+            let (estado, cuerpo) =
+                pedir(&router, "GET", "/api/profesor/quizzes", Some(token), None).await;
+            assert_eq!(estado, esperado, "BancoDeQuizzes / {rol}: {cuerpo}");
+        }
+
+        // Ámbito `Administracion`: solo el admin del dispositivo.
+        for (rol, token, esperado) in [
+            ("admin del dispositivo", &admin, StatusCode::OK),
+            ("docente", &profe, StatusCode::FORBIDDEN),
+            ("estudiante", &ana, StatusCode::FORBIDDEN),
+        ] {
+            let (estado, cuerpo) =
+                pedir(&router, "GET", "/admin/dashboard", Some(token), None).await;
+            assert_eq!(estado, esperado, "Administracion / {rol}: {cuerpo}");
+            if esperado == StatusCode::FORBIDDEN {
+                assert_eq!(como_json(&cuerpo)["error"], MSG_403, "{rol}: {cuerpo}");
+            }
+        }
+
+        // Ámbito `ResponderActividad`: el admin califica sin persistir, el
+        // docente no responde y el estudiante sí persiste su intento.
+        let (estado, cuerpo) =
+            pedir(&router, "POST", &responder, Some(&admin), Some(entrega())).await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "ResponderActividad / admin del dispositivo: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["persistido"], false);
+        assert_eq!(filas_intentos(&db), 0, "el admin no deja intentos");
+
+        let (estado, cuerpo) =
+            pedir(&router, "POST", &responder, Some(&profe), Some(entrega())).await;
+        assert_eq!(
+            estado,
+            StatusCode::FORBIDDEN,
+            "ResponderActividad / docente: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["error"], MSG_403);
+        assert_eq!(
+            filas_intentos(&db),
+            0,
+            "el docente rechazado no deja intentos"
+        );
+
+        let (estado, cuerpo) =
+            pedir(&router, "POST", &responder, Some(&ana), Some(entrega())).await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "ResponderActividad / estudiante: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["persistido"], true);
+        assert_eq!(filas_intentos(&db), 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn un_token_con_rol_de_cuenta_inexistente_no_hereda_el_panel_del_admin() {
+        // El admin del dispositivo se reconoce por no llevar rol (solo lo emite
+        // `/admin/login`), no por no tener fila. Un token con rol cuya cuenta ya
+        // no existe no puede degradar a «admin del dispositivo»: se cierra.
+        let (state, dir) = AppState::for_test("auth-cuenta-borrada");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let profe = alta_docente(&router, &admin, "profe").await;
+        db.conn()
+            .unwrap()
+            .execute("DELETE FROM usuarios WHERE usuario = 'profe'", [])
+            .expect("borrar la cuenta");
+
+        for uri in [
+            "/admin/dashboard".to_string(),
+            "/api/profesor/quizzes".to_string(),
+            "/api/usuarios/me".to_string(),
+        ] {
+            let (estado, cuerpo) = pedir(&router, "GET", &uri, Some(&profe), None).await;
+            assert_eq!(
+                estado,
+                StatusCode::UNAUTHORIZED,
+                "{uri} debe cerrarse a una cuenta que ya no existe: {cuerpo}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(dir);
     }

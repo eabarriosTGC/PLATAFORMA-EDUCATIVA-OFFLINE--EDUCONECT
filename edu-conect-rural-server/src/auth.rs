@@ -1,18 +1,19 @@
-//! Módulo de autenticación para el panel de administración.
+//! Módulo de autenticación y autorización de la plataforma.
 //!
 //! Proporciona:
-//! - `POST /admin/login` — autenticación y emisión de JWT
-//! - Middleware `AuthLayer` que protege todas las rutas `/admin/*`
+//! - `POST /admin/login` — autenticación y emisión de JWT del admin del dispositivo
+//! - Middleware `AuthLayer` que protege las rutas autenticadas: valida el JWT y
+//!   resuelve la cuenta real **en cada petición** (A3)
+//! - `permite` y `AmbitoLayer`: la matriz única de ámbitos que decide qué rol
+//!   atraviesa cada sección (A5)
 //!
 //! Dependencias externas: jsonwebtoken, bcrypt, chrono.
 
-// TODO: integrar AuthLayer en main.rs (ver CRITICO 1)
 #![allow(dead_code)]
 
 use std::{
     future::Future,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -25,20 +26,21 @@ use chrono::Utc;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use tower::{Layer, Service};
 
-use crate::db::Database;
+use crate::db::{Database, ESTADO_ACTIVO};
 use crate::models::{ApiError, AuthClaims, AuthUser, LoginPayload, LoginResponse, Rol};
 
 /// Capa de autenticación JWT.
+///
+/// Lleva la base porque la sesión se resuelve por petición (A3): el token dice
+/// quién entró, la fila `usuarios` dice si sigue pudiendo entrar.
 #[derive(Clone)]
 pub struct AuthLayer {
-    secret: Arc<String>,
+    db: Database,
 }
 
 impl AuthLayer {
-    pub fn new(secret: String) -> Self {
-        Self {
-            secret: Arc::new(secret),
-        }
+    pub fn new(db: Database) -> Self {
+        Self { db }
     }
 }
 
@@ -48,7 +50,7 @@ impl<S> Layer<S> for AuthLayer {
     fn layer(&self, inner: S) -> Self::Service {
         AuthMiddleware {
             inner,
-            secret: self.secret.clone(),
+            db: self.db.clone(),
         }
     }
 }
@@ -57,8 +59,28 @@ impl<S> Layer<S> for AuthLayer {
 #[derive(Clone)]
 pub struct AuthMiddleware<S> {
     inner: S,
-    secret: Arc<String>,
+    db: Database,
 }
+
+/// Rechazo de una cuenta dada de baja (A3).
+///
+/// Es un 403 y no un 401: la sesión es válida y el token no venció; lo que no
+/// está vigente es la cuenta. El panel no debe expulsar al usuario a la pantalla
+/// de login como si la clave hubiera fallado.
+pub const MSG_CUENTA_INACTIVA: &str =
+    "Tu cuenta está inactiva: consulta con tu docente o con el administrador del nodo";
+
+/// Rechazo de un token con rol cuya fila `usuarios` ya no existe.
+///
+/// Es un 401 porque la identidad ya no se puede revalidar: el usuario tiene que
+/// volver a entrar, y el login (que también exige la fila) le dirá qué pasa.
+pub const MSG_CUENTA_INEXISTENTE: &str = "Esta cuenta ya no existe: vuelve a iniciar sesión";
+
+/// Rechazo del ámbito cuando el rol no lo tiene (A5).
+///
+/// Mismo texto que antes de unificar la autorización: el token es válido, pero
+/// este rol no tiene esta sección.
+pub const MSG_SIN_AMBITO: &str = "Este rol no tiene acceso a esta sección";
 
 impl<S> Service<Request> for AuthMiddleware<S>
 where
@@ -74,7 +96,7 @@ where
     }
 
     fn call(&mut self, req: Request) -> Self::Future {
-        let secret = self.secret.clone();
+        let db = self.db.clone();
         let mut inner = self.inner.clone();
 
         Box::pin(async move {
@@ -87,20 +109,22 @@ where
             match auth_header {
                 Some(h) if h.starts_with("Bearer ") => {
                     let token = h.trim_start_matches("Bearer ").trim();
-                    match decode_token(token, &secret) {
-                        Ok(claims) => {
-                            let mut req = req;
-                            req.extensions_mut().insert(AuthUser {
-                                usuario: claims.sub.clone(),
-                                rol: claims.rol.clone(),
-                            });
-                            inner.call(req).await
+                    let claims = match decode_token(token, &db.jwt_secret) {
+                        Ok(claims) => claims,
+                        Err(_) => {
+                            return Ok(auth_error_response(
+                                StatusCode::UNAUTHORIZED,
+                                "Token inválido",
+                            ))
                         }
-                        Err(_e) => Ok(auth_error_response(
-                            StatusCode::UNAUTHORIZED,
-                            "Token inválido",
-                        )),
-                    }
+                    };
+                    let mut req = req;
+                    let sesion = match resolver_sesion(&db, &claims) {
+                        Ok(sesion) => sesion,
+                        Err((codigo, motivo)) => return Ok(auth_error_response(codigo, motivo)),
+                    };
+                    req.extensions_mut().insert(sesion);
+                    inner.call(req).await
                 }
                 Some(_) => Ok(auth_error_response(
                     StatusCode::UNAUTHORIZED,
@@ -113,6 +137,54 @@ where
             }
         })
     }
+}
+
+/// Resuelve la cuenta real de la sesión y arma el [`AuthUser`] de los handlers.
+///
+/// Es el **único** punto donde se decide la identidad de una petición (A3, A5):
+///
+/// - token **sin rol** → admin del dispositivo. Lo emite `/admin/login` y su
+///   `sub` vive en `admin_usuarios`, no en `usuarios`: no hay fila que leer, así
+///   que no hay `estado` que consultar. Se reconoce por el token y no por el
+///   nombre, para que una cuenta educativa llamada `admin` (A6) no ocupe su
+///   lugar ni lo deje fuera del panel.
+/// - token **con rol** → se ignora el rol del token y manda la fila `usuarios`:
+///   cuenta inactiva → 403; cuenta inexistente → 401; si está vigente, el rol
+///   del `AuthUser` es el de la base.
+fn resolver_sesion(
+    db: &Database,
+    claims: &AuthClaims,
+) -> Result<AuthUser, (StatusCode, &'static str)> {
+    if claims.rol.is_none() {
+        return Ok(AuthUser {
+            usuario: claims.sub.clone(),
+            rol: None,
+            id: None,
+        });
+    }
+
+    let cuenta = match db.cuenta_de_sesion(&claims.sub) {
+        Ok(cuenta) => cuenta,
+        Err(e) => {
+            tracing::error!("No se pudo resolver la cuenta de la sesión: {e}");
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "No se pudo verificar la sesión",
+            ));
+        }
+    };
+    let Some(cuenta) = cuenta else {
+        return Err((StatusCode::UNAUTHORIZED, MSG_CUENTA_INEXISTENTE));
+    };
+    if cuenta.estado != ESTADO_ACTIVO {
+        return Err((StatusCode::FORBIDDEN, MSG_CUENTA_INACTIVA));
+    }
+
+    Ok(AuthUser {
+        usuario: claims.sub.clone(),
+        rol: Some(cuenta.rol),
+        id: Some(cuenta.id),
+    })
 }
 
 /// FromRequestParts para handlers protegidos.
@@ -191,50 +263,83 @@ fn auth_error_response(code: StatusCode, msg: &str) -> Response {
     (code, Json(ApiError { error: msg.into() })).into_response()
 }
 
-// ── Guardia de rol ────────────────────────────────────────────────────
+// ── Matriz de ámbitos ────────────────────────────────────────────────
 
-/// Ámbito protegido: qué roles pueden atravesar la guardia.
+/// Ámbitos de la aplicación (A5).
+///
+/// Cada nest o ruta declara el suyo en el router (`AmbitoLayer`) y el handler no
+/// vuelve a preguntar por el rol. Una ruta nueva hereda el ámbito de su nest, y
+/// con él la regla: nadie gana permisos por olvidarse de una comprobación.
 #[derive(Clone, Copy, Debug)]
 pub enum Ambito {
-    /// `/api/profesor/*`: cualquier token válido, salvo estudiante (S1, S2).
-    Profesor,
-    /// Alta de docentes: solo el admin del dispositivo (S1).
-    Admin,
+    /// `/api/usuarios/me*`: el perfil y la credencial propios (S8-S10).
+    CuentaPropia,
+    /// Nómina, progreso, reporte, exportar, alta de alumno y clave de
+    /// emergencia: el panel del docente.
+    PerfilDocente,
+    /// `/api/profesor/quizzes*` y la nómina derivada de los intentos (S5).
+    BancoDeQuizzes,
+    /// `/admin/*`: el panel del dispositivo (S1, T10).
+    Administracion,
+    /// `POST /api/quizzes/{id}/responder` (S13).
+    ResponderActividad,
 }
 
-impl Ambito {
-    fn permite(self, rol: Option<&str>) -> bool {
-        match self {
-            // Un estudiante no administra la plataforma ni la nómina.
-            Ambito::Profesor => rol != Some("estudiante"),
-            // `None` es el token de `/admin/login` emitido hoy y antes de esta
-            // unidad: debe seguir entrando igual que siempre.
-            Ambito::Admin => matches!(rol, None | Some("admin")),
+/// La matriz de autorización, en un solo sitio (A5).
+///
+/// | Ámbito | admin del dispositivo | docente | estudiante |
+/// |---|---|---|---|
+/// | `CuentaPropia` | sí | sí | sí |
+/// | `PerfilDocente` | sí | sí | no |
+/// | `BancoDeQuizzes` | sí | sí | no |
+/// | `Administracion` | sí | no | no |
+/// | `ResponderActividad` | sí (califica sin persistir) | no | sí |
+///
+/// `rol` es **siempre** el de la base (`AuthUser::rol`, resuelto en
+/// `AuthLayer`), nunca el del token. `None` es el admin del dispositivo, que no
+/// tiene fila en `usuarios`: es el único rol que no se puede leer de la base.
+///
+/// `admin` es el rol de una fila `usuarios`, que la API no crea (el alta sólo
+/// produce docentes y estudiantes) pero que el esquema admite; se trata como el
+/// administrador mientras la sesión siga siendo una cuenta.
+pub fn permite(rol: Option<&str>, ambito: Ambito) -> bool {
+    match ambito {
+        // El perfil propio es de quien tiene la sesión, sea cual sea su rol.
+        Ambito::CuentaPropia => true,
+        // El panel docente: la nómina no es del alumno.
+        Ambito::PerfilDocente | Ambito::BancoDeQuizzes => {
+            matches!(rol, None | Some("docente") | Some("admin"))
         }
+        // La administración del nodo es sólo del admin del dispositivo.
+        Ambito::Administracion => matches!(rol, None | Some("admin")),
+        // Un intento persistido es evidencia de que **ese estudiante** lo hizo:
+        // un docente no responde y una cuenta `admin` tampoco. El admin del
+        // dispositivo califica la prueba de humo, pero no persiste nada.
+        Ambito::ResponderActividad => matches!(rol, None | Some("estudiante")),
     }
 }
 
-/// Guardia de rol, pequeña y en un solo sitio.
+/// Guardia de ámbito: aplica la matriz de `permite` antes de llegar al handler.
 ///
 /// Se aplica **dentro** de `AuthLayer`: cuando corre, el JWT ya está validado y
-/// `AuthUser` ya está en las extensiones. `AuthLayer` solo comprueba la firma y
-/// la expiración; esta guardia es la que mira el rol.
+/// `AuthUser` ya lleva el rol de la base. `AuthLayer` decide la identidad; esta
+/// guardia decide el paso por la sección.
 #[derive(Clone)]
-pub struct RolLayer {
+pub struct AmbitoLayer {
     ambito: Ambito,
 }
 
-impl RolLayer {
+impl AmbitoLayer {
     pub fn new(ambito: Ambito) -> Self {
         Self { ambito }
     }
 }
 
-impl<S> Layer<S> for RolLayer {
-    type Service = RolMiddleware<S>;
+impl<S> Layer<S> for AmbitoLayer {
+    type Service = AmbitoMiddleware<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        RolMiddleware {
+        AmbitoMiddleware {
             inner,
             ambito: self.ambito,
         }
@@ -242,12 +347,12 @@ impl<S> Layer<S> for RolLayer {
 }
 
 #[derive(Clone)]
-pub struct RolMiddleware<S> {
+pub struct AmbitoMiddleware<S> {
     inner: S,
     ambito: Ambito,
 }
 
-impl<S> Service<Request> for RolMiddleware<S>
+impl<S> Service<Request> for AmbitoMiddleware<S>
 where
     S: Service<Request, Response = Response> + Clone + Send + 'static,
     S::Future: Send + 'static,
@@ -267,13 +372,10 @@ where
             .get::<AuthUser>()
             .and_then(|u| u.rol.clone());
 
-        if !self.ambito.permite(rol.as_deref()) {
+        if !permite(rol.as_deref(), self.ambito) {
             // 403: el token es válido, pero este rol no tiene esta sección.
             return Box::pin(async move {
-                Ok(auth_error_response(
-                    StatusCode::FORBIDDEN,
-                    "Este rol no tiene acceso a esta sección",
-                ))
+                Ok(auth_error_response(StatusCode::FORBIDDEN, MSG_SIN_AMBITO))
             });
         }
         Box::pin(async move { inner.call(req).await })

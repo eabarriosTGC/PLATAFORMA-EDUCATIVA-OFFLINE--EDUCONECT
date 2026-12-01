@@ -97,6 +97,28 @@ pub enum CambioCredencial {
     ActualIncorrecta,
 }
 
+/// Único `estado` de una cuenta utilizable (A3).
+///
+/// El esquema sólo admite `activo` e `inactivo` (`006_usuarios.sql`); toda
+/// comprobación de vigencia compara contra esta constante para no repetir el
+/// texto en dos capas.
+pub const ESTADO_ACTIVO: &str = "activo";
+
+/// Cuenta real de una sesión, resuelta **en cada petición** (A3, A5).
+///
+/// El token sólo aporta el `sub`; el rol y el estado vigentes se leen de
+/// `usuarios`, así una baja o un cambio de rol surten efecto con el token que el
+/// usuario ya tiene en la mano.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CuentaDeSesion {
+    /// Fila `usuarios.id`: el actor que auditan las escrituras.
+    pub id: i64,
+    /// Rol vigente en la base (`estudiante`, `docente` o `admin`).
+    pub rol: String,
+    /// `estado` vigente (ver [`ESTADO_ACTIVO`]).
+    pub estado: String,
+}
+
 /// Errores tipificados de la capa de base de datos.
 #[derive(Error, Debug)]
 pub enum DbError {
@@ -833,7 +855,7 @@ impl Database {
             return Err(DbError::Validacion(CREDENCIAL_INVALIDA.into()));
         }
 
-        if estado != "activo" {
+        if estado != ESTADO_ACTIVO {
             return Err(DbError::Validacion(
                 "La cuenta está inactiva. Consulta con tu docente.".into(),
             ));
@@ -870,12 +892,41 @@ impl Database {
         Ok(usuarios)
     }
 
-    /// Fila `usuarios` del `sub` del token, si existe.
+    /// Cuenta real de una sesión, leída **en cada petición autenticada** (A3, A5).
     ///
-    /// El admin del dispositivo vive en `admin_usuarios` y no tiene fila aquí:
-    /// devuelve `None` para que `creado_por` quede NULL en vez de inventar un id.
-    pub fn id_usuario(&self, usuario: &str) -> Result<Option<i64>, DbError> {
-        Ok(self.id_y_rol_usuario(usuario)?.map(|(id, _)| id))
+    /// `None` cuando el `sub` del token no tiene fila en `usuarios`: es el caso
+    /// del admin del dispositivo, que vive en `admin_usuarios`. Quién decide que
+    /// esa ausencia es una sesión de administrador es `auth::AuthLayer`, y sólo
+    /// cuando el token no declara rol; un token con rol cuya fila desapareció no
+    /// se convierte en admin por esta vía.
+    ///
+    /// **Coste asumido:** una lectura de `usuarios` por petición autenticada. En
+    /// un nodo escolar son decenas de cuentas y un `SELECT` por índice único de
+    /// una base local; es el precio de que una baja o un cambio de rol surtan
+    /// efecto de inmediato en lugar de esperar a que caduque un token de 24 h.
+    ///
+    /// **Punto único de extensión:** aquí es donde la próxima unidad (A4)
+    /// comparará la `credencial_version` del token contra la de la base antes de
+    /// devolver la cuenta. No hay columna todavía: este método es la única
+    /// lectura que habrá que tocar, porque ningún handler lee el rol por su
+    /// cuenta.
+    pub fn cuenta_de_sesion(&self, usuario: &str) -> Result<Option<CuentaDeSesion>, DbError> {
+        let conn = self.conn()?;
+        match conn.query_row(
+            "SELECT id, rol, estado FROM usuarios WHERE usuario = ?1",
+            params![usuario.trim().to_lowercase()],
+            |row| {
+                Ok(CuentaDeSesion {
+                    id: row.get(0)?,
+                    rol: row.get(1)?,
+                    estado: row.get(2)?,
+                })
+            },
+        ) {
+            Ok(cuenta) => Ok(Some(cuenta)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(DbError::Sqlite(e)),
+        }
     }
 
     /// Fila propia con la marca de emergencia, para `GET /api/usuarios/me` (S8, S12).
@@ -2715,10 +2766,13 @@ mod tests {
         assert_eq!(docentes[0].id, profe.id);
         assert!(db.listar_usuarios_por_rol(Rol::Admin).unwrap().is_empty());
 
-        // `creado_por` se resuelve por la fila real de `usuarios` o no se pone;
-        // el admin del dispositivo no tiene fila aqui.
-        assert_eq!(db.id_usuario("PROFE").unwrap(), Some(profe.id));
-        assert_eq!(db.id_usuario("admin").unwrap(), None);
+        // El actor se resuelve por la fila real de `usuarios`; el admin del
+        // dispositivo no tiene fila aquí y la sesión lo sabe por su ausencia (A3).
+        assert_eq!(
+            db.cuenta_de_sesion("PROFE").unwrap().map(|c| c.id),
+            Some(profe.id)
+        );
+        assert_eq!(db.cuenta_de_sesion("admin").unwrap(), None);
         drop(db);
         limpiar_db(&path);
     }

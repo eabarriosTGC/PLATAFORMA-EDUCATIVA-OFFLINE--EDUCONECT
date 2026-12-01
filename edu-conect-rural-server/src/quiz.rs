@@ -582,8 +582,7 @@ mod tests {
         }
         for invalido in [Some(0), Some(-1), Some(101)] {
             p.intentos_permitidos = invalido;
-            let err = validar(&p)
-                .expect_err(&format!("{invalido:?} deberia rechazarse"));
+            let err = validar(&p).expect_err(&format!("{invalido:?} deberia rechazarse"));
             let mensaje = err.to_string();
             assert!(
                 mensaje.contains("intentos"),

@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use tower_http::services::ServeDir;
 use tracing_subscriber::EnvFilter;
 
-use db::{Database, DbError, SearchResult};
+use db::{Database, DbError, NuevoIntento, SearchResult};
 use models::{
     ActualizarPerfil, ApiError, ArchivoResponse, CambiarCredencial, Curso, LoginPayload,
     LoginResponse, NuevaCredencial, NuevoProgreso, NuevoUsuario, Progreso, Rol, Usuario,
@@ -1225,10 +1225,7 @@ async fn quiz_estudiante_responder(
     Path(id): Path<i64>,
     Json(entrega): Json<EntregaConClave>,
 ) -> Result<Json<RespuestaIntentoQuiz>, (StatusCode, Json<ApiError>)> {
-    let quiz = state
-        .db
-        .obtener_quiz_estudiante(id)
-        .map_err(map_db_error)?;
+    let quiz = state.db.obtener_quiz_estudiante(id).map_err(map_db_error)?;
     let respuestas = EntregaQuiz {
         respuestas: entrega.respuestas,
     };
@@ -1238,7 +1235,10 @@ async fn quiz_estudiante_responder(
     // El admin del dispositivo no vive en `usuarios`: califica (prueba de humo)
     // pero no se le atribuye un intento a nadie. Por eso tampoco le aplica el
     // techo de intentos: no persiste, no gasta nada.
-    let Some((usuario_id, rol)) = state.db.id_y_rol_usuario(&user.usuario).map_err(map_db_error)?
+    let Some((usuario_id, rol)) = state
+        .db
+        .id_y_rol_usuario(&user.usuario)
+        .map_err(map_db_error)?
     else {
         return Ok(Json(respuesta_sin_persistir(
             resultado_segun_visibilidad(&quiz, resultado),
@@ -1299,17 +1299,17 @@ async fn quiz_estudiante_responder(
 
     let guardado = state
         .db
-        .guardar_intento(
-            id,
+        .guardar_intento(&NuevoIntento {
+            quiz_id: id,
             usuario_id,
-            entrega.clave_idempotencia.as_deref(),
-            &respuestas_json,
-            f64::from(resultado.porcentaje),
-            resultado.correctas as i64,
-            resultado.total as i64,
+            clave_idempotencia: entrega.clave_idempotencia.as_deref(),
+            respuestas_json: &respuestas_json,
+            porcentaje: f64::from(resultado.porcentaje),
+            correctas: resultado.correctas as i64,
+            total: resultado.total as i64,
             // El docente decide el techo por quiz (S17): `None` = los que quiera.
-            quiz.intentos_permitidos,
-        )
+            limite: quiz.intentos_permitidos,
+        })
         .map_err(map_db_error)?;
 
     let resultado = if guardado.reenviado {
@@ -3417,7 +3417,11 @@ mod http_usuarios {
             "/api/profesor/estudiantes",
         ] {
             let (estado, cuerpo) = pedir(&router, "GET", uri, Some(&token), None).await;
-            assert_eq!(estado, StatusCode::OK, "{uri} debe seguir abierta: {cuerpo}");
+            assert_eq!(
+                estado,
+                StatusCode::OK,
+                "{uri} debe seguir abierta: {cuerpo}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(dir);
@@ -3534,8 +3538,7 @@ mod http_usuarios {
         assert_eq!(docentes[0]["usuario"], "profe");
 
         // Un estudiante no puede dar de alta docentes.
-        let token_estudiante =
-            registrarse_y_entrar(&router, "curioso", "Curioso", "clave2").await;
+        let token_estudiante = registrarse_y_entrar(&router, "curioso", "Curioso", "clave2").await;
         let (estado, cuerpo) = pedir(
             &router,
             "POST",
@@ -3790,7 +3793,10 @@ mod http_usuarios {
         }
         assert_eq!(cuerpo["usuario"], "ana");
         assert_eq!(cuerpo["rol"], "estudiante");
-        assert_eq!(cuerpo["nombre"], "Ana Pérez", "el login lee el nombre nuevo");
+        assert_eq!(
+            cuerpo["nombre"], "Ana Pérez",
+            "el login lee el nombre nuevo"
+        );
         assert_eq!(
             cuerpo["debe_cambiar_password"], false,
             "una cuenta recien registrada no debe cambiar nada"
@@ -3940,7 +3946,10 @@ mod http_usuarios {
             estado_credencial(&db, "beto");
         assert_eq!(id_tras, id);
         assert_eq!(emergencia_tras, 0);
-        assert!(actualizada_en.is_some(), "el cambio deja la fecha de auditoria");
+        assert!(
+            actualizada_en.is_some(),
+            "el cambio deja la fecha de auditoria"
+        );
         assert_eq!(actualizada_por, Some(id_tras), "se audita al propio dueno");
 
         drop(db);
@@ -4124,7 +4133,8 @@ mod http_usuarios {
         let (state, dir) = AppState::for_test("usr-profesor-listado");
         let admin = token_admin(&state);
         let router = app(state);
-        let token_profe = crear_docente_y_entrar(&router, &admin, "profe", "Profe Uno", "clave1").await;
+        let token_profe =
+            crear_docente_y_entrar(&router, &admin, "profe", "Profe Uno", "clave1").await;
         crear_docente_y_entrar(&router, &admin, "profe2", "Profe Dos", "clave2").await;
 
         // Se crean desordenados a proposito: el orden de la respuesta es del servidor.
@@ -4157,7 +4167,9 @@ mod http_usuarios {
         assert_eq!(estado, StatusCode::OK, "cuerpo: {cuerpo}");
         let listado = como_json(&cuerpo);
         assert_eq!(listado["total"], 3, "solo estudiantes: {cuerpo}");
-        let estudiantes = listado["estudiantes"].as_array().expect("lista de estudiantes");
+        let estudiantes = listado["estudiantes"]
+            .as_array()
+            .expect("lista de estudiantes");
         let usuarios: Vec<&str> = estudiantes
             .iter()
             .map(|e| e["usuario"].as_str().unwrap())
@@ -4245,7 +4257,8 @@ mod http_usuarios {
         let db = state.db.clone();
         let admin = token_admin(&state);
         let router = app(state);
-        let token_profe = crear_docente_y_entrar(&router, &admin, "profe", "Profe Uno", "clave1").await;
+        let token_profe =
+            crear_docente_y_entrar(&router, &admin, "profe", "Profe Uno", "clave1").await;
         let (id_profe, _, _, _) = estado_credencial(&db, "profe");
 
         // Alta del alumno sin abrir sesion con el.
@@ -4645,7 +4658,10 @@ mod http_intentos {
 
         // Diferencial: las rutas publicas del mismo bloque de cuestionarios se
         // quedan como estaban (solo cambia `responder`).
-        for uri in ["/api/quizzes".to_string(), format!("/api/quizzes/{id}/jugar")] {
+        for uri in [
+            "/api/quizzes".to_string(),
+            format!("/api/quizzes/{id}/jugar"),
+        ] {
             let (estado, cuerpo) = pedir(&router, "GET", &uri, None, None).await;
             assert_eq!(
                 estado,
@@ -4696,7 +4712,10 @@ mod http_intentos {
         assert_eq!(estado, StatusCode::OK, "segundo intento: {cuerpo}");
         let segundo = como_json(&cuerpo);
         assert_eq!(segundo["persistido"], true);
-        assert_eq!(segundo["numero"], 2, "el numero correlaciona por (quiz, alumno)");
+        assert_eq!(
+            segundo["numero"], 2,
+            "el numero correlaciona por (quiz, alumno)"
+        );
         assert_ne!(segundo["intento_id"], primero["intento_id"]);
 
         assert_eq!(filas_intentos(&db), 2, "dos envios, dos intentos");
@@ -4736,7 +4755,11 @@ mod http_intentos {
                 Some(entrega(Some("clave-1"))),
             )
             .await;
-            assert_eq!(estado, StatusCode::OK, "el reenvio no puede fallar: {cuerpo}");
+            assert_eq!(
+                estado,
+                StatusCode::OK,
+                "el reenvio no puede fallar: {cuerpo}"
+            );
             let repetido = como_json(&cuerpo);
             assert_eq!(repetido["persistido"], true);
             assert_eq!(repetido["numero"], 1);
@@ -4747,7 +4770,11 @@ mod http_intentos {
             assert_eq!(repetido["porcentaje"], guardado["porcentaje"]);
             assert_eq!(repetido["detalle"], guardado["detalle"]);
         }
-        assert_eq!(filas_intentos(&db), 1, "la clave evita el intento duplicado");
+        assert_eq!(
+            filas_intentos(&db),
+            1,
+            "la clave evita el intento duplicado"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4779,7 +4806,11 @@ mod http_intentos {
             Some(entrega(Some("clave-1"))),
         )
         .await;
-        assert_eq!(estado, StatusCode::OK, "el primer intento se guarda: {cuerpo}");
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "el primer intento se guarda: {cuerpo}"
+        );
         let primero = como_json(&cuerpo);
         assert_eq!(primero["persistido"], true);
         assert_eq!(primero["numero"], 1);
@@ -4905,11 +4936,25 @@ mod http_intentos {
             Some(entrega(Some("oculto-1"))),
         )
         .await;
-        assert_eq!(estado, StatusCode::OK, "el envio normal sigue guardando: {cuerpo}");
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "el envio normal sigue guardando: {cuerpo}"
+        );
         let guardado = como_json(&cuerpo);
-        assert_eq!(guardado["detalle"], serde_json::json!([]), "detalle vacio: {cuerpo}");
-        assert_eq!(guardado["porcentaje"], 100, "el puntaje no se toca: {cuerpo}");
-        assert_eq!(guardado["correctas"], 1, "las correctas no se tocan: {cuerpo}");
+        assert_eq!(
+            guardado["detalle"],
+            serde_json::json!([]),
+            "detalle vacio: {cuerpo}"
+        );
+        assert_eq!(
+            guardado["porcentaje"], 100,
+            "el puntaje no se toca: {cuerpo}"
+        );
+        assert_eq!(
+            guardado["correctas"], 1,
+            "las correctas no se tocan: {cuerpo}"
+        );
         assert_eq!(guardado["total"], 1);
         assert_eq!(guardado["persistido"], true);
 
@@ -4922,9 +4967,17 @@ mod http_intentos {
             Some(entrega(Some("oculto-1"))),
         )
         .await;
-        assert_eq!(estado, StatusCode::OK, "el reenvio responde igual: {cuerpo}");
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "el reenvio responde igual: {cuerpo}"
+        );
         let repetido = como_json(&cuerpo);
-        assert_eq!(repetido["detalle"], serde_json::json!([]), "detalle vacio: {cuerpo}");
+        assert_eq!(
+            repetido["detalle"],
+            serde_json::json!([]),
+            "detalle vacio: {cuerpo}"
+        );
         assert_eq!(repetido["numero"], 1);
         assert_eq!(repetido["porcentaje"], 100);
         assert_eq!(filas_intentos(&db), 1, "el reenvio no duplica");
@@ -4956,11 +5009,7 @@ mod http_intentos {
         let detalle = con_detalle["detalle"]
             .as_array()
             .unwrap_or_else(|| panic!("detalle debe ser lista: {cuerpo}"));
-        assert_eq!(
-            detalle.len(),
-            2,
-            "un booleano por pregunta: {cuerpo}"
-        );
+        assert_eq!(detalle.len(), 2, "un booleano por pregunta: {cuerpo}");
         assert_eq!(con_detalle["detalle"], serde_json::json!([true, true]));
 
         let _ = std::fs::remove_dir_all(dir);
@@ -5067,7 +5116,11 @@ mod http_intentos {
             "PUT",
             &ruta,
             Some(&admin),
-            Some(cuerpo_quiz_decisiones("Sumas configuradas", Some(100), false)),
+            Some(cuerpo_quiz_decisiones(
+                "Sumas configuradas",
+                Some(100),
+                false,
+            )),
         )
         .await;
         assert_eq!(estado, StatusCode::OK, "100 intentos es valido: {cuerpo}");
@@ -5096,7 +5149,11 @@ mod http_intentos {
             Some(entrega(None)),
         )
         .await;
-        assert_eq!(estado, StatusCode::OK, "el admin debe poder calificar: {cuerpo}");
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "el admin debe poder calificar: {cuerpo}"
+        );
         let resultado = como_json(&cuerpo);
         assert_eq!(resultado["porcentaje"], 100);
         assert_eq!(resultado["correctas"], 1);
@@ -5294,7 +5351,11 @@ mod http_intentos {
             Some(serde_json::json!({ "respuestas": vec![serde_json::json!(1); 200] })),
         )
         .await;
-        assert_eq!(estado, StatusCode::OK, "200 respuestas se aceptan: {cuerpo}");
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "200 respuestas se aceptan: {cuerpo}"
+        );
         assert_eq!(como_json(&cuerpo)["persistido"], true);
         assert_eq!(intentos_del_estudiante(&db, "ana"), 1);
 
@@ -5340,15 +5401,13 @@ mod http_intentos {
         let ruta = format!("/api/quizzes/{id}/responder");
 
         // Envío normal: sigue guardando (PRESERVE de S13).
-        let (estado, cuerpo) = pedir(
-            &router,
-            "POST",
-            &ruta,
-            Some(&token),
-            Some(entrega(None)),
-        )
-        .await;
-        assert_eq!(estado, StatusCode::OK, "un envio normal sigue guardando: {cuerpo}");
+        let (estado, cuerpo) =
+            pedir(&router, "POST", &ruta, Some(&token), Some(entrega(None))).await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "un envio normal sigue guardando: {cuerpo}"
+        );
         assert_eq!(como_json(&cuerpo)["persistido"], true);
         assert_eq!(intentos_del_estudiante(&db, "beto"), 1);
 
@@ -5821,10 +5880,7 @@ mod http_login_limite {
             MSG_LIMITE,
             "mismo mensaje que /admin/login: {cuerpo}"
         );
-        assert!(
-            !cuerpo.contains("token"),
-            "el 429 no emite token: {cuerpo}"
-        );
+        assert!(!cuerpo.contains("token"), "el 429 no emite token: {cuerpo}");
 
         // Desde la MISMA IP y acto seguido, otro alumno entra: la clase no queda
         // castigada por el error de un compañero.

@@ -274,10 +274,7 @@ mod tests {
             (Rol::Docente, "docente"),
             (Rol::Admin, "admin"),
         ] {
-            assert_eq!(
-                serde_json::to_string(&rol).unwrap(),
-                format!("\"{texto}\"")
-            );
+            assert_eq!(serde_json::to_string(&rol).unwrap(), format!("\"{texto}\""));
             assert_eq!(rol.as_str(), texto);
             assert_eq!(texto.parse::<Rol>().unwrap(), rol);
             assert_eq!(Rol::try_from(texto).unwrap(), rol);

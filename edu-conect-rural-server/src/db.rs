@@ -40,6 +40,25 @@ pub struct IntentoGuardado {
     pub reenviado: bool,
 }
 
+/// Intento calificado, listo para guardarse (S13, S17).
+///
+/// Agrupa los datos que `Database::guardar_intento` necesita con un nombre por
+/// campo: los mismos que antes viajaban como ocho argumentos sueltos, cuyo
+/// orden era invisible en cada llamada.
+#[derive(Debug, Clone, Copy)]
+pub struct NuevoIntento<'a> {
+    pub quiz_id: i64,
+    pub usuario_id: i64,
+    pub clave_idempotencia: Option<&'a str>,
+    pub respuestas_json: &'a str,
+    pub porcentaje: f64,
+    pub correctas: i64,
+    pub total: i64,
+    /// `None` = los intentos que el alumno quiera; `Some(n)` = techo de `n`
+    /// filas guardadas, igual que `quizzes.intentos_permitidos`.
+    pub limite: Option<i64>,
+}
+
 /// Estudiante que participó en una actividad (S5: la nómina sale de `intentos`).
 #[derive(Debug, Clone, Serialize)]
 pub struct ParticipanteQuiz {
@@ -222,16 +241,16 @@ impl Database {
                  CHECK(publicado IN (0,1));",
             )?;
         }
-        if !columnas.iter().any(|nombre| nombre == "intentos_permitidos") {
+        if !columnas
+            .iter()
+            .any(|nombre| nombre == "intentos_permitidos")
+        {
             tx.execute_batch(
                 "ALTER TABLE quizzes ADD COLUMN intentos_permitidos INTEGER \
                  CHECK(intentos_permitidos IS NULL OR intentos_permitidos >= 1);",
             )?;
         }
-        if !columnas
-            .iter()
-            .any(|nombre| nombre == "mostrar_respuestas")
-        {
+        if !columnas.iter().any(|nombre| nombre == "mostrar_respuestas") {
             tx.execute_batch(
                 "ALTER TABLE quizzes ADD COLUMN mostrar_respuestas INTEGER NOT NULL DEFAULT 0 \
                  CHECK(mostrar_respuestas IN (0,1));",
@@ -545,9 +564,9 @@ impl Database {
             .next()
             .map(|c| c.is_ascii_lowercase())
             .unwrap_or(false);
-        let solo_permitidos = normalizado.chars().all(|c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
-        });
+        let solo_permitidos = normalizado
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
         if !empieza_por_letra || !solo_permitidos {
             return Err(DbError::Validacion(
                 "El usuario solo admite letras, números, punto, guion y guion bajo, \
@@ -781,14 +800,24 @@ impl Database {
                 ))
             },
         );
-        let (id, usuario_guardado, nombre, grado, idioma, rol_texto, hash, estado, creado_en, emergencia) =
-            match fila {
-                Ok(fila) => fila,
-                Err(rusqlite::Error::QueryReturnedNoRows) => {
-                    return Err(DbError::Validacion(CREDENCIAL_INVALIDA.into()))
-                }
-                Err(e) => return Err(DbError::Sqlite(e)),
-            };
+        let (
+            id,
+            usuario_guardado,
+            nombre,
+            grado,
+            idioma,
+            rol_texto,
+            hash,
+            estado,
+            creado_en,
+            emergencia,
+        ) = match fila {
+            Ok(fila) => fila,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Err(DbError::Validacion(CREDENCIAL_INVALIDA.into()))
+            }
+            Err(e) => return Err(DbError::Sqlite(e)),
+        };
 
         if !bcrypt::verify(password, &hash).unwrap_or(false) {
             return Err(DbError::Validacion(CREDENCIAL_INVALIDA.into()));
@@ -885,9 +914,7 @@ impl Database {
         cambios: &ActualizarPerfil,
     ) -> Result<Usuario, DbError> {
         let (id, rol) = self.id_y_rol_usuario(usuario)?.ok_or_else(|| {
-            DbError::NoEncontrado(
-                "Esta sesión no tiene una cuenta de usuario que editar".into(),
-            )
+            DbError::NoEncontrado("Esta sesión no tiene una cuenta de usuario que editar".into())
         })?;
 
         let es_estudiante = rol == "estudiante";
@@ -948,9 +975,7 @@ impl Database {
         nueva: &str,
     ) -> Result<CambioCredencial, DbError> {
         let (id, _rol) = self.id_y_rol_usuario(usuario)?.ok_or_else(|| {
-            DbError::NoEncontrado(
-                "Esta sesión no tiene una cuenta de usuario que editar".into(),
-            )
+            DbError::NoEncontrado("Esta sesión no tiene una cuenta de usuario que editar".into())
         })?;
 
         // La regla de la nueva se valida antes de leer el hash: un cuerpo
@@ -1129,6 +1154,9 @@ impl Database {
 
     /// Guarda un intento ya calificado (S13).
     ///
+    /// Los datos llegan agrupados en [`NuevoIntento`], un nombre por campo, así
+    /// que la firma no depende del orden de ocho valores sueltos.
+    ///
     /// Reglas que impone, todas **dentro de la misma transacción** `IMMEDIATE`:
     /// - Primero el reenvío: misma `clave_idempotencia` + mismo alumno ⇒ se
     ///   devuelve el intento ya guardado (`reenviado: true`), sin insertar, y el
@@ -1147,17 +1175,18 @@ impl Database {
     ///
     /// Solo inserta: el trigger `intentos_inmutables` (BEFORE UPDATE) no puede
     /// dispararse desde aquí.
-    pub fn guardar_intento(
-        &self,
-        quiz_id: i64,
-        usuario_id: i64,
-        clave_idempotencia: Option<&str>,
-        respuestas_json: &str,
-        porcentaje: f64,
-        correctas: i64,
-        total: i64,
-        limite: Option<i64>,
-    ) -> Result<IntentoGuardado, DbError> {
+    pub fn guardar_intento(&self, nuevo: &NuevoIntento<'_>) -> Result<IntentoGuardado, DbError> {
+        let NuevoIntento {
+            quiz_id,
+            usuario_id,
+            clave_idempotencia,
+            respuestas_json,
+            porcentaje,
+            correctas,
+            total,
+            limite,
+        } = *nuevo;
+
         let clave = match clave_idempotencia.map(str::trim).filter(|c| !c.is_empty()) {
             Some(clave) if clave.chars().count() > 200 => {
                 return Err(DbError::Validacion(
@@ -1276,7 +1305,9 @@ impl Database {
         quiz_id: i64,
     ) -> Result<Option<IntentoGuardado>, DbError> {
         match Self::intento_por_clave(conn, clave)? {
-            Some((dueno, quiz_guardado, guardado)) if dueno == usuario_id && quiz_guardado == quiz_id => {
+            Some((dueno, quiz_guardado, guardado))
+                if dueno == usuario_id && quiz_guardado == quiz_id =>
+            {
                 Ok(Some(guardado))
             }
             // Misma clave, mismo alumno, otra actividad: no es un reenvío.
@@ -2293,7 +2324,10 @@ mod tests {
         );
         // La contrasena minima (4) se guarda verificable.
         assert_eq!(
-            db.autenticar_usuario("ana.perez_1", "abcd").unwrap().usuario.id,
+            db.autenticar_usuario("ana.perez_1", "abcd")
+                .unwrap()
+                .usuario
+                .id,
             creado.id
         );
         drop(db);
@@ -2309,7 +2343,11 @@ mod tests {
 
         for repetido in ["juan", "JUAN", "  Juan  "] {
             let err = db
-                .crear_usuario(&nuevo(repetido, "Otro Juan", "clave2"), Rol::Estudiante, None)
+                .crear_usuario(
+                    &nuevo(repetido, "Otro Juan", "clave2"),
+                    Rol::Estudiante,
+                    None,
+                )
                 .expect_err("el usuario duplicado debe rechazarse");
             assert!(
                 matches!(err, DbError::Validacion(_)),
@@ -2331,22 +2369,12 @@ mod tests {
         // S3: la credencial tiene forma de usuario, no de nombre visible.
         let (db, path) = db_con_usuarios("usr-invalidos");
         let largo = "a".repeat(41);
-        for usuario in [
-            "ma ria",
-            "1maria",
-            "ab",
-            "ma@ria",
-            "",
-            largo.as_str(),
-        ] {
-            let err = match db.crear_usuario(
-                &nuevo(usuario, "Maria", "clave1"),
-                Rol::Estudiante,
-                None,
-            ) {
-                Err(e) => e,
-                Ok(u) => panic!("'{usuario}' debe rechazarse, pero se creo {u:?}"),
-            };
+        for usuario in ["ma ria", "1maria", "ab", "ma@ria", "", largo.as_str()] {
+            let err =
+                match db.crear_usuario(&nuevo(usuario, "Maria", "clave1"), Rol::Estudiante, None) {
+                    Err(e) => e,
+                    Ok(u) => panic!("'{usuario}' debe rechazarse, pero se creo {u:?}"),
+                };
             assert!(
                 matches!(err, DbError::Validacion(_)),
                 "'{usuario}' debe rechazarse como Validacion: {err:?}"
@@ -2526,7 +2554,11 @@ mod tests {
             .crear_usuario(&nuevo("profe", "Profe Uno", "clave1"), Rol::Docente, None)
             .unwrap();
         let juan1 = db
-            .crear_usuario(&nuevo("juan1", "Juan Perez", "clave2"), Rol::Estudiante, None)
+            .crear_usuario(
+                &nuevo("juan1", "Juan Perez", "clave2"),
+                Rol::Estudiante,
+                None,
+            )
             .unwrap();
         let juan2 = db
             .crear_usuario(
@@ -2629,21 +2661,48 @@ mod tests {
         let beto = estudiante(&db, "beto", "Beto Ipuana", "3°");
 
         let primero = db
-            .guardar_intento(quiz_id, ana, None, "[1]", 100.0, 1, 1, None)
+            .guardar_intento(&NuevoIntento {
+                quiz_id,
+                usuario_id: ana,
+                clave_idempotencia: None,
+                respuestas_json: "[1]",
+                porcentaje: 100.0,
+                correctas: 1,
+                total: 1,
+                limite: None,
+            })
             .unwrap();
         assert_eq!(primero.numero, 1);
         assert!(!primero.reenviado, "un envío nuevo no es un reenvío");
         assert!(primero.id > 0);
 
         let segundo = db
-            .guardar_intento(quiz_id, ana, None, "[0]", 0.0, 0, 1, None)
+            .guardar_intento(&NuevoIntento {
+                quiz_id,
+                usuario_id: ana,
+                clave_idempotencia: None,
+                respuestas_json: "[0]",
+                porcentaje: 0.0,
+                correctas: 0,
+                total: 1,
+                limite: None,
+            })
             .unwrap();
         assert_eq!(segundo.numero, 2, "el segundo intento de Ana es el 2");
         assert_ne!(segundo.id, primero.id);
 
         // Otro alumno empieza su propia secuencia en 1.
         let de_beto = db
-            .guardar_intento(quiz_id, beto, None, "[1]", 100.0, 1, 1, None)
+            .guardar_intento(&NuevoIntento {
+                quiz_id,
+                usuario_id: beto,
+                clave_idempotencia: None,
+                respuestas_json: "[1]",
+                porcentaje: 100.0,
+                correctas: 1,
+                total: 1,
+                limite: None,
+            })
             .unwrap();
         assert_eq!(de_beto.numero, 1);
 
@@ -2676,13 +2735,31 @@ mod tests {
         let ana = estudiante(&db, "ana", "Ana Perez", "5°");
 
         let guardado = db
-            .guardar_intento(quiz_id, ana, Some("clave-a"), "[1]", 100.0, 1, 1, None)
+            .guardar_intento(&NuevoIntento {
+                quiz_id,
+                usuario_id: ana,
+                clave_idempotencia: Some("clave-a"),
+                respuestas_json: "[1]",
+                porcentaje: 100.0,
+                correctas: 1,
+                total: 1,
+                limite: None,
+            })
             .unwrap();
         assert_eq!(guardado.numero, 1);
         assert_eq!(guardado.respuestas, "[1]");
 
         let repetido = db
-            .guardar_intento(quiz_id, ana, Some("  clave-a  "), "[0]", 0.0, 0, 1, None)
+            .guardar_intento(&NuevoIntento {
+                quiz_id,
+                usuario_id: ana,
+                clave_idempotencia: Some("  clave-a  "),
+                respuestas_json: "[0]",
+                porcentaje: 0.0,
+                correctas: 0,
+                total: 1,
+                limite: None,
+            })
             .unwrap();
         assert!(repetido.reenviado, "el reenvío se anuncia");
         assert_eq!(repetido.id, guardado.id);
@@ -2696,7 +2773,16 @@ mod tests {
         // `UNIQUE (clave_idempotencia)` es global: otra persona no puede reusarla.
         let beto = estudiante(&db, "beto", "Beto Ipuana", "3°");
         let err = db
-            .guardar_intento(quiz_id, beto, Some("clave-a"), "[1]", 100.0, 1, 1, None)
+            .guardar_intento(&NuevoIntento {
+                quiz_id,
+                usuario_id: beto,
+                clave_idempotencia: Some("clave-a"),
+                respuestas_json: "[1]",
+                porcentaje: 100.0,
+                correctas: 1,
+                total: 1,
+                limite: None,
+            })
             .expect_err("la clave de otro alumno no se acepta");
         assert!(matches!(err, DbError::Validacion(_)), "error: {err:?}");
         assert_eq!(filas_intentos(&db), 1);
@@ -2716,14 +2802,32 @@ mod tests {
 
         // Con techo de uno el primer envío entra.
         let primero = db
-            .guardar_intento(quiz_id, ana, Some("clave-1"), "[1]", 100.0, 1, 1, Some(1))
+            .guardar_intento(&NuevoIntento {
+                quiz_id,
+                usuario_id: ana,
+                clave_idempotencia: Some("clave-1"),
+                respuestas_json: "[1]",
+                porcentaje: 100.0,
+                correctas: 1,
+                total: 1,
+                limite: Some(1),
+            })
             .unwrap();
         assert_eq!(primero.numero, 1);
         assert!(!primero.reenviado);
 
         // El segundo envío, con clave nueva, choca con el techo.
         let err = db
-            .guardar_intento(quiz_id, ana, Some("clave-2"), "[1]", 100.0, 1, 1, Some(1))
+            .guardar_intento(&NuevoIntento {
+                quiz_id,
+                usuario_id: ana,
+                clave_idempotencia: Some("clave-2"),
+                respuestas_json: "[1]",
+                porcentaje: 100.0,
+                correctas: 1,
+                total: 1,
+                limite: Some(1),
+            })
             .expect_err("el segundo intento no puede guardarse");
         assert!(matches!(err, DbError::LimiteAlcanzado(_)), "error: {err:?}");
         assert_eq!(
@@ -2738,7 +2842,16 @@ mod tests {
         // El reenvío de la primera clave gana sobre el techo: es el mismo
         // intento, no uno nuevo.
         let repetido = db
-            .guardar_intento(quiz_id, ana, Some("clave-1"), "[0]", 0.0, 0, 1, Some(1))
+            .guardar_intento(&NuevoIntento {
+                quiz_id,
+                usuario_id: ana,
+                clave_idempotencia: Some("clave-1"),
+                respuestas_json: "[0]",
+                porcentaje: 0.0,
+                correctas: 0,
+                total: 1,
+                limite: Some(1),
+            })
             .unwrap();
         assert!(repetido.reenviado, "el reenvío se anuncia");
         assert_eq!(repetido.id, primero.id);
@@ -2753,19 +2866,55 @@ mod tests {
         let beto = estudiante(&db, "beto", "Beto Ipuana", "3°");
         for esperado in 1..=3 {
             let guardado = db
-                .guardar_intento(quiz_id, beto, None, "[1]", 100.0, 1, 1, None)
+                .guardar_intento(&NuevoIntento {
+                    quiz_id,
+                    usuario_id: beto,
+                    clave_idempotencia: None,
+                    respuestas_json: "[1]",
+                    porcentaje: 100.0,
+                    correctas: 1,
+                    total: 1,
+                    limite: None,
+                })
                 .unwrap();
             assert_eq!(guardado.numero, esperado, "sin techo no hay rechazo");
         }
 
         // Un techo mayor a uno cuenta filas y explica el número exacto.
         let carla = estudiante(&db, "carla", "Carla Ipuana", "2°");
-        db.guardar_intento(quiz_id, carla, None, "[1]", 100.0, 1, 1, Some(2))
-            .unwrap();
-        db.guardar_intento(quiz_id, carla, None, "[0]", 0.0, 0, 1, Some(2))
-            .unwrap();
+        db.guardar_intento(&NuevoIntento {
+            quiz_id,
+            usuario_id: carla,
+            clave_idempotencia: None,
+            respuestas_json: "[1]",
+            porcentaje: 100.0,
+            correctas: 1,
+            total: 1,
+            limite: Some(2),
+        })
+        .unwrap();
+        db.guardar_intento(&NuevoIntento {
+            quiz_id,
+            usuario_id: carla,
+            clave_idempotencia: None,
+            respuestas_json: "[0]",
+            porcentaje: 0.0,
+            correctas: 0,
+            total: 1,
+            limite: Some(2),
+        })
+        .unwrap();
         let err = db
-            .guardar_intento(quiz_id, carla, None, "[1]", 100.0, 1, 1, Some(2))
+            .guardar_intento(&NuevoIntento {
+                quiz_id,
+                usuario_id: carla,
+                clave_idempotencia: None,
+                respuestas_json: "[1]",
+                porcentaje: 100.0,
+                correctas: 1,
+                total: 1,
+                limite: Some(2),
+            })
             .expect_err("el tercer intento supera un techo de dos");
         assert_eq!(
             err.to_string(),
@@ -2822,10 +2971,7 @@ mod tests {
                 .expect("la fila vieja sigue ahí")
             };
             assert_eq!(fila.0, "Viejo");
-            assert_eq!(
-                fila.1, None,
-                "una base vieja queda en intentos ilimitados"
-            );
+            assert_eq!(fila.1, None, "una base vieja queda en intentos ilimitados");
             assert_eq!(
                 fila.2, 0,
                 "sin la columna, las respuestas quedan ocultas por omisión"
@@ -2835,7 +2981,10 @@ mod tests {
                 // El CHECK de la columna nueva no admite un 0.
                 let conn = db.conn().unwrap();
                 let err = conn
-                    .execute("UPDATE quizzes SET intentos_permitidos = 0 WHERE id = 1", [])
+                    .execute(
+                        "UPDATE quizzes SET intentos_permitidos = 0 WHERE id = 1",
+                        [],
+                    )
                     .expect_err("0 intentos no es un techo válido");
                 assert!(
                     err.to_string().to_lowercase().contains("check"),
@@ -2857,12 +3006,39 @@ mod tests {
         let ana = estudiante(&db, "ana", "Ana Perez", "5°");
         let _carla = estudiante(&db, "carla", "Carla Ipuana", "2°");
 
-        db.guardar_intento(quiz_id, zulema, None, "[0]", 40.0, 0, 1, None)
-            .unwrap();
-        db.guardar_intento(quiz_id, ana, None, "[0]", 60.0, 0, 1, None)
-            .unwrap();
-        db.guardar_intento(quiz_id, ana, None, "[1]", 90.0, 1, 1, None)
-            .unwrap();
+        db.guardar_intento(&NuevoIntento {
+            quiz_id,
+            usuario_id: zulema,
+            clave_idempotencia: None,
+            respuestas_json: "[0]",
+            porcentaje: 40.0,
+            correctas: 0,
+            total: 1,
+            limite: None,
+        })
+        .unwrap();
+        db.guardar_intento(&NuevoIntento {
+            quiz_id,
+            usuario_id: ana,
+            clave_idempotencia: None,
+            respuestas_json: "[0]",
+            porcentaje: 60.0,
+            correctas: 0,
+            total: 1,
+            limite: None,
+        })
+        .unwrap();
+        db.guardar_intento(&NuevoIntento {
+            quiz_id,
+            usuario_id: ana,
+            clave_idempotencia: None,
+            respuestas_json: "[1]",
+            porcentaje: 90.0,
+            correctas: 1,
+            total: 1,
+            limite: None,
+        })
+        .unwrap();
 
         let participantes = db.listar_participantes_por_quiz(quiz_id).unwrap();
         assert_eq!(participantes.len(), 2, "Carla no intentó nada");
@@ -2883,7 +3059,10 @@ mod tests {
             .is_empty());
 
         // El dueño del quiz se puede consultar sin ser quien pregunta.
-        assert_eq!(db.propietario_de_quiz(quiz_id).unwrap().as_deref(), Some("profe"));
+        assert_eq!(
+            db.propietario_de_quiz(quiz_id).unwrap().as_deref(),
+            Some("profe")
+        );
         assert_eq!(db.propietario_de_quiz(9999).unwrap(), None);
         drop(db);
         limpiar_db(&path);

@@ -45,6 +45,10 @@ CREATE TABLE IF NOT EXISTS usuarios (
     -- admin). El alumno debe cambiarla al entrar. No es un permiso: es una marca de que la
     -- credencial actual es conocida por un tercero.
     credencial_emergencia     INTEGER NOT NULL DEFAULT 0 CHECK (credencial_emergencia IN (0, 1)),
+    -- Version de la credencial: se incrementa en cada escritura de hash y viaja en el
+    -- token. Un token con version distinta a la de la fila se rechaza con 401, que es
+    -- como cambiar o reasignar una contrasena invalida las sesiones ya abiertas.
+    credencial_version         INTEGER NOT NULL DEFAULT 0,
     -- Reasignación de contraseña: quién y cuándo. El admin puede cambiarle la clave a
     -- cualquiera que la haya olvidado (S10) y el docente puede dejar una de emergencia a un
     -- alumno (S11). Sin estas dos columnas ese acto no deja rastro y una nota discutida

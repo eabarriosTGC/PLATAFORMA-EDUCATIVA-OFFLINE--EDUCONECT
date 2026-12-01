@@ -81,6 +81,10 @@ pub struct CuentaAutenticada {
     /// `true` mientras la credencial vigente la estableció un tercero (docente o
     /// admin): el alumno debe cambiarla al entrar (S11, S12).
     pub debe_cambiar_password: bool,
+    /// `usuarios.credencial_version` de la fila autenticada (A4). Viaja en el
+    /// token que emite el login y es lo que invalida las sesiones anteriores en
+    /// cuanto la contraseña cambia.
+    pub credencial_version: i64,
 }
 
 /// Resultado de un cambio de credencial propio (S10).
@@ -117,6 +121,10 @@ pub struct CuentaDeSesion {
     pub rol: String,
     /// `estado` vigente (ver [`ESTADO_ACTIVO`]).
     pub estado: String,
+    /// Versión vigente de la credencial (A4). El token de la sesión lleva la
+    /// versión con la que se emitió; una diferencia significa que la contraseña
+    /// cambió después y la sesión ya no rige.
+    pub credencial_version: i64,
 }
 
 /// Errores tipificados de la capa de base de datos.
@@ -287,9 +295,28 @@ impl Database {
     ///
     /// Idempotente: el script usa `IF NOT EXISTS` porque se re-ejecuta en cada
     /// arranque. Ver `odd/tasks/usuarios-roles-y-alta.md` (T1).
+    ///
+    /// A4 suma `credencial_version` con el mismo patrón guardado de las columnas
+    /// de `quizzes`: `PRAGMA table_info` y `ALTER` sólo si falta. La columna no
+    /// está en `006_usuarios.sql` porque la base de la unidad anterior no la
+    /// tiene y hace falta agregarla sin un ledger de migraciones.
+    ///
+    /// **Esquema nuevo: requiere revisión S3 antes de fusionar.**
     fn ejecutar_migraciones_usuarios(conn: &mut Connection) -> Result<(), DbError> {
         let tx = conn.transaction()?;
         tx.execute_batch(include_str!("../migrations/006_usuarios.sql"))?;
+        let columnas = {
+            let mut stmt = tx.prepare("PRAGMA table_info(usuarios)")?;
+            let nombres = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            nombres
+        };
+        if !columnas.iter().any(|nombre| nombre == "credencial_version") {
+            tx.execute_batch(
+                "ALTER TABLE usuarios ADD COLUMN credencial_version INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
         tx.commit()?;
         tracing::info!("Migración de usuarios e intentos ejecutada");
         Ok(())
@@ -713,12 +740,14 @@ impl Database {
 
     /// Única escritura de `credencial_hash` de una cuenta.
     ///
-    /// Concentra las tres invariantes de toda reasignación de contraseña, para
+    /// Concentra las cuatro invariantes de toda reasignación de contraseña, para
     /// que ninguna ruta pueda olvidar una: el hash nuevo es verificable, la
-    /// marca de emergencia queda como la fija el llamante y la auditoría
-    /// (`credencial_actualizada_en` / `_por`) se escribe siempre. El actor sólo
-    /// es `None` cuando quien reasigna es el admin del dispositivo, que no tiene
-    /// fila en `usuarios` (mismo criterio que `creado_por`).
+    /// marca de emergencia queda como la fija el llamante, la auditoría
+    /// (`credencial_actualizada_en` / `_por`) se escribe siempre y la
+    /// `credencial_version` sube en uno (A4), lo que invalida de inmediato todo
+    /// token emitido con la contraseña anterior. El actor sólo es `None` cuando
+    /// quien reasigna es el admin del dispositivo, que no tiene fila en
+    /// `usuarios` (mismo criterio que `creado_por`).
     fn escribir_credencial(
         &self,
         id: i64,
@@ -731,8 +760,8 @@ impl Database {
         let conn = self.conn()?;
         conn.execute(
             "UPDATE usuarios SET credencial_hash = ?1, credencial_emergencia = ?2, \
-             credencial_actualizada_en = datetime('now'), credencial_actualizada_por = ?3 \
-             WHERE id = ?4",
+             credencial_actualizada_en = datetime('now'), credencial_actualizada_por = ?3, \
+             credencial_version = credencial_version + 1 WHERE id = ?4",
             params![hash, emergencia as i64, actor, id],
         )?;
         Ok(())
@@ -815,7 +844,7 @@ impl Database {
         let conn = self.conn()?;
         let fila = conn.query_row(
             "SELECT id, usuario, nombre, grado, idioma, rol, credencial_hash, estado, creado_en, \
-             credencial_emergencia FROM usuarios WHERE usuario = ?1",
+             credencial_emergencia, credencial_version FROM usuarios WHERE usuario = ?1",
             params![buscado],
             |row| {
                 Ok((
@@ -829,6 +858,7 @@ impl Database {
                     row.get::<_, String>(7)?,
                     row.get::<_, String>(8)?,
                     row.get::<_, i64>(9)?,
+                    row.get::<_, i64>(10)?,
                 ))
             },
         );
@@ -843,6 +873,7 @@ impl Database {
             estado,
             creado_en,
             emergencia,
+            credencial_version,
         ) = match fila {
             Ok(fila) => fila,
             Err(rusqlite::Error::QueryReturnedNoRows) => {
@@ -875,6 +906,7 @@ impl Database {
                 creado_en,
             },
             debe_cambiar_password: emergencia != 0,
+            credencial_version,
         })
     }
 
@@ -905,21 +937,21 @@ impl Database {
     /// una base local; es el precio de que una baja o un cambio de rol surtan
     /// efecto de inmediato en lugar de esperar a que caduque un token de 24 h.
     ///
-    /// **Punto único de extensión:** aquí es donde la próxima unidad (A4)
-    /// comparará la `credencial_version` del token contra la de la base antes de
-    /// devolver la cuenta. No hay columna todavía: este método es la única
-    /// lectura que habrá que tocar, porque ningún handler lee el rol por su
-    /// cuenta.
+    /// **Punto único de extensión (A4):** el token de la sesión lleva la
+    /// `credencial_version` con la que se emitió; el llamante (`auth::AuthLayer`)
+    /// la compara contra esta y rechaza la petición si difieren. Aquí sólo se
+    /// lee la fila: la decisión de rechazar vive en la capa de autenticación.
     pub fn cuenta_de_sesion(&self, usuario: &str) -> Result<Option<CuentaDeSesion>, DbError> {
         let conn = self.conn()?;
         match conn.query_row(
-            "SELECT id, rol, estado FROM usuarios WHERE usuario = ?1",
+            "SELECT id, rol, estado, credencial_version FROM usuarios WHERE usuario = ?1",
             params![usuario.trim().to_lowercase()],
             |row| {
                 Ok(CuentaDeSesion {
                     id: row.get(0)?,
                     rol: row.get(1)?,
                     estado: row.get(2)?,
+                    credencial_version: row.get(3)?,
                 })
             },
         ) {
@@ -2774,6 +2806,130 @@ mod tests {
         );
         assert_eq!(db.cuenta_de_sesion("admin").unwrap(), None);
         drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
+    fn test_credencial_version_sube_en_cada_escritura_de_credencial() {
+        // A4: el alta nace en 0 y cada escritura de credencial suma uno: cambio
+        // propio, reset del admin y emergencia del docente. Es la señal que
+        // invalida los tokens ya emitidos.
+        let (db, path) = db_con_usuarios("usr-version-credencial");
+        let alumno = db
+            .crear_usuario(&nuevo("ana", "Ana Perez", "clave1"), Rol::Estudiante, None)
+            .unwrap();
+        let docente = db
+            .crear_usuario(&nuevo("profe", "Profe Uno", "clave1"), Rol::Docente, None)
+            .unwrap();
+
+        let version = |db: &Database| {
+            db.cuenta_de_sesion("ana")
+                .unwrap()
+                .expect("la cuenta existe")
+                .credencial_version
+        };
+        assert_eq!(version(&db), 0, "el alta no gasta una versión");
+
+        // Cambio propio (S10).
+        assert_eq!(
+            db.cambiar_credencial_propia("ana", "clave1", "clave2")
+                .unwrap(),
+            CambioCredencial::Hecho
+        );
+        assert_eq!(version(&db), 1);
+
+        // Reset del admin del dispositivo: el actor no tiene fila (`None`).
+        db.reasignar_credencial(alumno.id, "clave3", None).unwrap();
+        assert_eq!(version(&db), 2);
+
+        // Contraseña de emergencia puesta por el docente (S11).
+        db.credencial_de_emergencia(alumno.id, "clave4", Some(docente.id))
+            .unwrap();
+        assert_eq!(version(&db), 3);
+
+        // Una actual incorrecta no escribe nada, así que no invalida la sesión.
+        assert_eq!(
+            db.cambiar_credencial_propia("ana", "no-es-la-mia", "clave5")
+                .unwrap(),
+            CambioCredencial::ActualIncorrecta
+        );
+        assert_eq!(version(&db), 3, "un intento rechazado no sube la versión");
+
+        drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
+    fn test_migracion_de_usuarios_agrega_credencial_version_a_una_base_vieja() {
+        // A4: no hay ledger de migraciones, cada arranque re-ejecuta los
+        // scripts. Una base creada con el esquema de usuarios anterior gana la
+        // columna sin perder sus filas, y el segundo arranque es un no-op.
+        let path = temp_db("usuarios-version-vieja");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE usuarios ( \
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                     usuario TEXT NOT NULL UNIQUE, \
+                     nombre TEXT NOT NULL, \
+                     grado TEXT, \
+                     idioma TEXT, \
+                     rol TEXT NOT NULL CHECK (rol IN ('estudiante', 'docente', 'admin')), \
+                     credencial_hash TEXT NOT NULL, \
+                     estado TEXT NOT NULL DEFAULT 'activo' \
+                         CHECK (estado IN ('activo', 'inactivo')), \
+                     creado_por INTEGER REFERENCES usuarios(id) ON DELETE SET NULL, \
+                     creado_en TEXT NOT NULL DEFAULT (datetime('now')), \
+                     credencial_emergencia INTEGER NOT NULL DEFAULT 0 \
+                         CHECK (credencial_emergencia IN (0, 1)), \
+                     credencial_actualizada_en TEXT, \
+                     credencial_actualizada_por INTEGER REFERENCES usuarios(id) \
+                         ON DELETE SET NULL); \
+                 INSERT INTO usuarios (usuario, nombre, rol, credencial_hash) \
+                 VALUES ('profe', 'Profe Viejo', 'docente', 'hash-viejo');",
+            )
+            .unwrap();
+        }
+
+        for arranque in 0..2 {
+            let db = Database::open_internal(
+                &path,
+                secret_test(),
+                Some("clave-segura-de-prueba".into()),
+            )
+            .unwrap_or_else(|e| panic!("arranque {arranque} sobre la base vieja: {e}"));
+
+            let columnas = {
+                let conn = db.conn().unwrap();
+                let mut stmt = conn.prepare("PRAGMA table_info(usuarios)").unwrap();
+                let nombres = stmt
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                nombres
+            };
+            assert_eq!(
+                columnas
+                    .iter()
+                    .filter(|nombre| nombre.as_str() == "credencial_version")
+                    .count(),
+                1,
+                "arranque {arranque}: la columna existe una sola vez"
+            );
+
+            let version: i64 = {
+                let conn = db.conn().unwrap();
+                conn.query_row(
+                    "SELECT credencial_version FROM usuarios WHERE usuario = 'profe'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("la fila vieja sigue ahí")
+            };
+            assert_eq!(version, 0, "una cuenta de la base vieja arranca en 0");
+            drop(db);
+        }
         limpiar_db(&path);
     }
 

@@ -82,6 +82,14 @@ pub const MSG_CUENTA_INEXISTENTE: &str = "Esta cuenta ya no existe: vuelve a ini
 /// este rol no tiene esta sección.
 pub const MSG_SIN_AMBITO: &str = "Este rol no tiene acceso a esta sección";
 
+/// Rechazo de un token emitido con una credencial que ya no rige (A4).
+///
+/// Es un 401 y no un 403: el token técnicamente vive, pero la sesión ya no
+/// representa a la contraseña vigente, así que el usuario tiene que volver a
+/// entrar. El texto se distingue a propósito del rechazo genérico de sesión
+/// vencida, para que la pantalla pueda explicar qué pasó.
+pub const MSG_CREDENCIAL_CAMBIADA: &str = "Tu contraseña cambió: vuelve a entrar";
+
 impl<S> Service<Request> for AuthMiddleware<S>
 where
     S: Service<Request, Response = Response> + Clone + Send + 'static,
@@ -149,8 +157,9 @@ where
 ///   nombre, para que una cuenta educativa llamada `admin` (A6) no ocupe su
 ///   lugar ni lo deje fuera del panel.
 /// - token **con rol** → se ignora el rol del token y manda la fila `usuarios`:
-///   cuenta inactiva → 403; cuenta inexistente → 401; si está vigente, el rol
-///   del `AuthUser` es el de la base.
+///   cuenta inactiva → 403; cuenta inexistente → 401; token emitido con una
+///   versión vieja de la credencial → 401 (A4); si está vigente, el rol del
+///   `AuthUser` es el de la base.
 fn resolver_sesion(
     db: &Database,
     claims: &AuthClaims,
@@ -178,6 +187,12 @@ fn resolver_sesion(
     };
     if cuenta.estado != ESTADO_ACTIVO {
         return Err((StatusCode::FORBIDDEN, MSG_CUENTA_INACTIVA));
+    }
+    // A4: toda escritura de credencial incrementa `credencial_version`. Un token
+    // sin el claim cuenta como 0, así una cuenta que nunca cambió su contraseña
+    // sigue entrando con el token que ya tenía.
+    if claims.version.unwrap_or(0) != cuenta.credencial_version {
+        return Err((StatusCode::UNAUTHORIZED, MSG_CREDENCIAL_CAMBIADA));
     }
 
     Ok(AuthUser {
@@ -211,17 +226,22 @@ where
 /// Crea un JWT con expiración de 24 horas, sin rol.
 ///
 /// Es el token del admin del dispositivo (`/admin/login`): idéntico antes y
-/// después de esta unidad, para que los tokens ya emitidos sigan valiendo.
+/// después de esta unidad, para que los tokens ya emitidos sigan valiendo. No
+/// lleva `version` porque esa sesión no tiene fila en `usuarios` (A4).
 pub fn create_token(usuario: &str, secret: &str) -> Result<String, jsonwebtoken::errors::Error> {
-    create_token_con_rol(usuario, None, secret)
+    create_token_con_rol(usuario, None, None, secret)
 }
 
-/// Crea un JWT con expiración de 24 horas declarando el rol (S6).
+/// Crea un JWT con expiración de 24 horas declarando el rol (S6) y la versión
+/// de la credencial con la que se emitió (A4).
 ///
-/// `rol: None` produce el token del admin del dispositivo.
+/// `rol: None` produce el token del admin del dispositivo; `version` sale de
+/// `usuarios.credencial_version` y es lo que invalida el token en cuanto la
+/// contraseña cambia.
 pub fn create_token_con_rol(
     usuario: &str,
     rol: Option<&str>,
+    version: Option<i64>,
     secret: &str,
 ) -> Result<String, jsonwebtoken::errors::Error> {
     let now = Utc::now();
@@ -233,6 +253,7 @@ pub fn create_token_con_rol(
         exp,
         iat,
         rol: rol.map(|r| r.to_string()),
+        version,
     };
 
     encode(

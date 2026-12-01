@@ -1924,6 +1924,9 @@ async fn login_usuario(
     let token = auth::create_token_con_rol(
         &cuenta.usuario.usuario,
         Some(cuenta.usuario.rol.as_str()),
+        // A4: la versión de la fila viaja en el token; cambiarla invalida las
+        // sesiones anteriores de esta cuenta.
+        Some(cuenta.credencial_version),
         &state.db.jwt_secret,
     )
     .map_err(|e| err_500(&format!("Error al generar token: {e}")))?;
@@ -6351,6 +6354,8 @@ mod http_autorizacion {
     /// Texto exacto del rechazo por cuenta inactiva (A3).
     const MSG_INACTIVA: &str =
         "Tu cuenta está inactiva: consulta con tu docente o con el administrador del nodo";
+    /// Texto exacto del rechazo por credencial cambiada (A4).
+    const MSG_CAMBIADA: &str = "Tu contraseña cambió: vuelve a entrar";
     /// Texto exacto de la guardia de ámbitos (A5).
     const MSG_403: &str = "Este rol no tiene acceso a esta sección";
 
@@ -6882,6 +6887,285 @@ mod http_autorizacion {
                 "{uri} debe cerrarse a una cuenta que ya no existe: {cuerpo}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Login por `/api/login` con una clave concreta; devuelve el token emitido.
+    async fn entrar_con(router: &Router, usuario: &str, password: &str) -> String {
+        let (estado, cuerpo) = pedir(
+            router,
+            "POST",
+            "/api/login",
+            None,
+            Some(serde_json::json!({ "usuario": usuario, "password": password })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::OK, "login de {usuario}: {cuerpo}");
+        como_json(&cuerpo)["token"]
+            .as_str()
+            .expect("token en la respuesta de login")
+            .to_string()
+    }
+
+    /// Token emitido antes de A4: lleva rol pero no el claim `version`.
+    fn token_legacy(secret: &str, usuario: &str, rol: &str) -> String {
+        let ahora = Utc::now().timestamp() as usize;
+        let claims = serde_json::json!({
+            "sub": usuario,
+            "exp": ahora + 3600,
+            "iat": ahora,
+            "rol": rol,
+        });
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .expect("token legado")
+    }
+
+    #[tokio::test]
+    async fn cambiar_la_clave_propia_invalida_el_token_con_el_que_se_cambio() {
+        // A4: los JWT viven 24 h. El token con el que se cambia la contraseña
+        // tiene que morir en el acto; si no, una sesión robada sobrevive al
+        // cambio que pretendía expulsarla.
+        let (state, dir) = AppState::for_test("auth-version-propia");
+        let admin = token_admin(&state);
+        let router = app(state);
+        let viejo = alta_docente(&router, &admin, "profe").await;
+
+        let (estado, cuerpo) =
+            pedir(&router, "GET", "/api/profesor/quizzes", Some(&viejo), None).await;
+        assert_eq!(estado, StatusCode::OK, "docente activo: {cuerpo}");
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "PUT",
+            "/api/usuarios/me/credencial",
+            Some(&viejo),
+            Some(serde_json::json!({ "actual": CLAVE, "nueva": "clave-nueva-1234" })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::NO_CONTENT, "cambio propio: {cuerpo}");
+
+        for uri in ["/api/profesor/quizzes", "/api/usuarios/me"] {
+            let (estado, cuerpo) = pedir(&router, "GET", uri, Some(&viejo), None).await;
+            assert_eq!(
+                estado,
+                StatusCode::UNAUTHORIZED,
+                "{uri} debe cerrarse al cambiar la clave: {cuerpo}"
+            );
+            assert_eq!(como_json(&cuerpo)["error"], MSG_CAMBIADA, "{uri}: {cuerpo}");
+        }
+
+        let nuevo = entrar_con(&router, "profe", "clave-nueva-1234").await;
+        let (estado, cuerpo) =
+            pedir(&router, "GET", "/api/profesor/quizzes", Some(&nuevo), None).await;
+        assert_eq!(estado, StatusCode::OK, "el login nuevo sí entra: {cuerpo}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn el_reset_del_admin_mata_todas_las_sesiones_abiertas_de_la_cuenta() {
+        // A4: el reset no elige una sesión, cambia la credencial: todas las que
+        // se emitieron antes —incluida la que el docente abrió después de su
+        // propio cambio de clave— quedan fuera.
+        let (state, dir) = AppState::for_test("auth-version-reset");
+        let db = state.db.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let primera = alta_docente(&router, &admin, "profe").await;
+        let (estado, cuerpo) = pedir(
+            &router,
+            "PUT",
+            "/api/usuarios/me/credencial",
+            Some(&primera),
+            Some(serde_json::json!({ "actual": CLAVE, "nueva": "clave-propia-1234" })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::NO_CONTENT, "cambio propio: {cuerpo}");
+        let segunda = entrar_con(&router, "profe", "clave-propia-1234").await;
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "GET",
+            "/api/profesor/quizzes",
+            Some(&segunda),
+            None,
+        )
+        .await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "la sesión posterior al cambio propio funciona: {cuerpo}"
+        );
+
+        let id = db
+            .cuenta_de_sesion("profe")
+            .unwrap()
+            .expect("la cuenta existe")
+            .id;
+        let (estado, cuerpo) = pedir(
+            &router,
+            "PUT",
+            &format!("/admin/usuarios/{id}/credencial"),
+            Some(&admin),
+            Some(serde_json::json!({ "nueva": "clave-del-admin" })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::NO_CONTENT, "reset del admin: {cuerpo}");
+
+        for (nombre, token) in [("primera", &primera), ("segunda", &segunda)] {
+            let (estado, cuerpo) =
+                pedir(&router, "GET", "/api/profesor/quizzes", Some(token), None).await;
+            assert_eq!(
+                estado,
+                StatusCode::UNAUTHORIZED,
+                "sesión {nombre} tras el reset: {cuerpo}"
+            );
+            assert_eq!(
+                como_json(&cuerpo)["error"],
+                MSG_CAMBIADA,
+                "sesión {nombre}: {cuerpo}"
+            );
+        }
+
+        let tercera = entrar_con(&router, "profe", "clave-del-admin").await;
+        let (estado, cuerpo) = pedir(
+            &router,
+            "GET",
+            "/api/profesor/quizzes",
+            Some(&tercera),
+            None,
+        )
+        .await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "la clave nueva abre una sesión que sí funciona: {cuerpo}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn el_admin_del_dispositivo_no_lleva_version_y_conserva_su_panel() {
+        // A4: el admin del dispositivo no tiene fila ni versión. Un cambio de
+        // clave en una cuenta educativa no puede tocarlo.
+        let (state, dir) = AppState::for_test("auth-version-admin");
+        let db = state.db.clone();
+        let secret = state.db.jwt_secret.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let claims = auth::decode_token(&admin, &secret).expect("token del admin");
+        assert_eq!(claims.rol, None, "el admin no lleva rol");
+        assert_eq!(claims.version, None, "el admin no lleva versión");
+
+        let profe = alta_docente(&router, &admin, "profe").await;
+        let (estado, cuerpo) = pedir(
+            &router,
+            "PUT",
+            "/api/usuarios/me/credencial",
+            Some(&profe),
+            Some(serde_json::json!({ "actual": CLAVE, "nueva": "otra-clave-larga-1234" })),
+        )
+        .await;
+        assert_eq!(
+            estado,
+            StatusCode::NO_CONTENT,
+            "cambio del docente: {cuerpo}"
+        );
+
+        let id = db
+            .cuenta_de_sesion("profe")
+            .unwrap()
+            .expect("la cuenta existe")
+            .id;
+        let (estado, cuerpo) = pedir(
+            &router,
+            "PUT",
+            &format!("/admin/usuarios/{id}/credencial"),
+            Some(&admin),
+            Some(serde_json::json!({ "nueva": "reset-del-admin-1234" })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::NO_CONTENT, "reset: {cuerpo}");
+
+        for uri in [
+            "/admin/dashboard".to_string(),
+            "/admin/usuarios".to_string(),
+            "/api/profesor/quizzes".to_string(),
+            "/api/profesor/estudiantes".to_string(),
+        ] {
+            let (estado, cuerpo) = pedir(&router, "GET", &uri, Some(&admin), None).await;
+            assert_eq!(
+                estado,
+                StatusCode::OK,
+                "{uri} debe seguir abierta al admin del dispositivo: {cuerpo}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn un_token_legacy_sin_version_vale_hasta_que_esa_cuenta_cambia_su_clave() {
+        // A4 compatibilidad: los tokens emitidos antes de esta unidad no traen
+        // `version` y cuentan como 0. Una cuenta que nunca cambió su clave sigue
+        // entrando con ellos; en cuanto la cambia, dejan de servir.
+        let (state, dir) = AppState::for_test("auth-version-legacy");
+        let secret = state.db.jwt_secret.clone();
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/admin/usuarios",
+            Some(&admin),
+            Some(serde_json::json!({
+                "usuario": "profe", "nombre": "Profe Uno", "password": CLAVE
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "alta del docente: {cuerpo}");
+
+        let legacy = token_legacy(&secret, "profe", "docente");
+        let (estado, cuerpo) =
+            pedir(&router, "GET", "/api/profesor/quizzes", Some(&legacy), None).await;
+        assert_eq!(
+            estado,
+            StatusCode::OK,
+            "sin claim y con la fila en 0, el token legacy entra: {cuerpo}"
+        );
+
+        // El propio token legacy alcanza para cambiar la clave (versión 0 → 1).
+        let (estado, cuerpo) = pedir(
+            &router,
+            "PUT",
+            "/api/usuarios/me/credencial",
+            Some(&legacy),
+            Some(serde_json::json!({ "actual": CLAVE, "nueva": "clave-nueva-1234" })),
+        )
+        .await;
+        assert_eq!(
+            estado,
+            StatusCode::NO_CONTENT,
+            "cambio con token legacy: {cuerpo}"
+        );
+
+        let (estado, cuerpo) =
+            pedir(&router, "GET", "/api/profesor/quizzes", Some(&legacy), None).await;
+        assert_eq!(
+            estado,
+            StatusCode::UNAUTHORIZED,
+            "tras el cambio, el token legacy deja de servir: {cuerpo}"
+        );
+        assert_eq!(como_json(&cuerpo)["error"], MSG_CAMBIADA);
 
         let _ = std::fs::remove_dir_all(dir);
     }

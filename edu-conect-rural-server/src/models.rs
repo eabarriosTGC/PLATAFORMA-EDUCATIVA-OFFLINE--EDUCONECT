@@ -79,6 +79,13 @@ pub struct AuthClaims {
     /// rol, y deben seguir decodificando y autenticando igual.
     #[serde(default)]
     pub rol: Option<String>,
+    /// `usuarios.credencial_version` al emitir el token (A4).
+    ///
+    /// Un token sin el claim es de antes de esta unidad (o del admin del
+    /// dispositivo) y cuenta como versión 0: una cuenta que nunca cambió su
+    /// contraseña tiene la fila en 0 y sigue entrando con su token viejo.
+    #[serde(default)]
+    pub version: Option<i64>,
 }
 
 /// Usuario autenticado, inyectado en handlers protegidos.
@@ -306,5 +313,18 @@ mod tests {
             serde_json::from_str(r#"{"sub":"admin","exp":1,"iat":0}"#).unwrap();
         assert_eq!(claims.sub, "admin");
         assert_eq!(claims.rol, None);
+        assert_eq!(
+            claims.version, None,
+            "sin claim, la version es la 0 implicita"
+        );
+    }
+
+    #[test]
+    fn claims_con_version_decodifican_el_entero() {
+        // A4: el login emite la version de la fila y la capa de auth la compara.
+        let claims: AuthClaims =
+            serde_json::from_str(r#"{"sub":"ana","exp":1,"iat":0,"rol":"estudiante","version":3}"#)
+                .unwrap();
+        assert_eq!(claims.version, Some(3));
     }
 }

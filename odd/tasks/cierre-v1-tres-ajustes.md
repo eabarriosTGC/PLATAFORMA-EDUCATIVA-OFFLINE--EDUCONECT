@@ -21,9 +21,10 @@
 
 | ID | Spec | Tarea | Ruta | Commit |
 |---|---|---|---|---|
-| T1 | S1 | Marcar como temporal la clave que pone un tercero al crear la cuenta: `crear_usuario_con_clave_de_tercero` en `src/db.rs`, usado por `admin_crear_docente` y `profesor_crear_estudiante`; el auto-registro sigue con `crear_usuario`. Dos tests RED/GREEN (db y HTTP) | inline | pendiente |
-| T2 | S2 | Pestaña «Resultados» en `static/profesor.html`: selector de cuestionario + tabla de participantes, reutilizando `peticionPanel`, `mostrarLoading/Error/Contenido` y `renderProgressBar` | inline | pendiente |
-| T3 | S3 | `for_test` e `ip_de_prueba` pasan a `#[cfg(test)]`; los seis módulos con las 54 pruebas pierden el `not(feature = "zim")`; `ZimLibrary::vacia()` bajo `cfg(test)` alimenta el campo `zim` en Full. `http_degradacion` (3 pruebas del 503 sin ZIM) sigue gated | inline | pendiente |
+| — | — | Plan de los tres ajustes | — | `069956e` |
+| T1 | S1 | Marcar como temporal la clave que pone un tercero al crear la cuenta: `crear_usuario_con_clave_de_tercero` en `src/db.rs`, usado por `admin_crear_docente` y `profesor_crear_estudiante`; el auto-registro sigue con `crear_usuario`. Dos tests RED/GREEN (db y HTTP) | inline | `537e663` |
+| T2 | S2 | Pestaña «Resultados» en `static/profesor.html`: selector de cuestionario + tabla de participantes, reutilizando `peticionPanel`, `mostrarLoading/Error/Contenido` y `renderProgressBar` | inline | `02d2b64` |
+| T3 | S3 | `for_test` e `ip_de_prueba` pasan a `#[cfg(test)]`; los seis módulos con las 54 pruebas pierden el `not(feature = "zim")`; `ZimLibrary::vacia()` bajo `cfg(test)` alimenta el campo `zim` en Full. `http_degradacion` (3 pruebas del 503 sin ZIM) sigue gated | inline | `72224e6` |
 
 ---
 
@@ -62,3 +63,11 @@
 **L2** (decisión del humano sobre el alcance de S1, verbatim de la opción elegida): «Todo password puesto por un tercero (recomendado)». Regla única: auto-registro sin marca; admin→docente y docente→alumno con marca. Consecuencia asumida: `POST /api/profesor/usuarios` empieza a devolver el alumno con `credencial_emergencia = 1` y ese alumno verá el aviso en su primer login.
 
 **L3** (evidencia del mapeo). El discriminador `creado_por.is_some()` **no sirve**: el admin del dispositivo no tiene fila en `usuarios` y llega como `None` (`src/main.rs:1994`), igual que el auto-registro. Por eso la distinción la lleva la ruta, que es la única que sabe quién eligió la clave. Ninguna de las 54 pruebas toca `/zim`, así que perder el gate no cambia sus expectativas. `libzim`/`xapian` no están instalados en esta máquina: Full no se puede compilar localmente, la verificación de T3 corresponde al job `con-zim` del CI.
+
+**L4** (verificación observada).
+
+- T1: RED en las dos capas (db y HTTP) antes del cambio, GREEN después.
+- Core completo: 157 (bins) + 78 (lib) + 11 (arranque) + 3 (integración), 0 fallos, exit 0 con `pipefail`; repetido para bins tras los cambios de T3: 157 en verde.
+- `cargo clippy --all-targets -- -D warnings` limpio y `cargo fmt --check` sin salida, con las tres unidades aplicadas.
+- Comprobación funcional contra el binario (14/14): alta del admin → el primer login avisa `debe_cambiar_password`; al elegir clave propia se apaga; quiz publicado; entrega de un alumno; `GET participantes` devuelve `total=1` con nombre, usuario, intentos y mejor porcentaje; `/profesor/` sirve las seis piezas de la pestaña.
+- **Pendiente**: la corrida `con-zim` del CI (Full) y la prueba de navegador de la pestaña; ninguna de las dos se puede ejecutar en este equipo.

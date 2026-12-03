@@ -515,6 +515,8 @@
     <button class="tab-btn active" data-tab="dashboard" role="tab" aria-selected="true">📈 Dashboard</button>
     <button class="tab-btn" data-tab="estudiantes" role="tab" aria-selected="false">👥 Estudiantes</button>
     <button class="tab-btn" data-tab="progreso" role="tab" aria-selected="false">📋 Progreso General</button>
+    <!-- S2: resultados por cuestionario. La API ya existía; faltaba la vista. -->
+    <button class="tab-btn" data-tab="resultados" id="tab-btn-resultados" role="tab" aria-selected="false" aria-controls="tab-resultados">🧪 Resultados</button>
     <button class="tab-btn" data-tab="perfil" role="tab" aria-selected="false">👤 Mi perfil</button>
     <!-- S1: solo existe para la sesión del admin del dispositivo. Nace oculta;
          el script la muestra cuando `educonect_profesor_modo` es 'admin'. -->
@@ -616,6 +618,25 @@
         </div>
         <div class="table-wrap" id="progreso-table"></div>
       </div>
+    </div>
+  </div>
+
+  <!-- ===== TAB: RESULTADOS POR CUESTIONARIO (S2) ===== -->
+  <div class="tab-content" id="tab-resultados" role="tabpanel" aria-labelledby="tab-btn-resultados">
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-title">🧪 Resultados por cuestionario</div>
+      <p class="form-hint">Elegí un cuestionario para ver quién lo respondió, cuántos intentos hizo y su mejor puntaje.</p>
+      <div class="filter-bar">
+        <label for="resultados-quiz">Cuestionario:</label>
+        <select id="resultados-quiz"></select>
+        <span class="results-meta" id="resultados-meta"></span>
+      </div>
+    </div>
+
+    <div id="resultados-loading" class="loading" style="display:none">Cargando resultados…</div>
+    <div id="resultados-error" class="error-box" role="alert" style="display:none"></div>
+    <div id="resultados-content" class="card">
+      <div class="table-wrap" id="resultados-table"></div>
     </div>
   </div>
 
@@ -949,6 +970,7 @@
     dashboard: document.getElementById('tab-dashboard'),
     estudiantes: document.getElementById('tab-estudiantes'),
     progreso: document.getElementById('tab-progreso'),
+    resultados: document.getElementById('tab-resultados'),
     perfil: document.getElementById('tab-perfil'),
     'cuentas-docentes': document.getElementById('tab-cuentas-docentes'),
   };
@@ -980,6 +1002,9 @@
     }
     if (tab === 'progreso' && !document.getElementById('progreso-table').childElementCount) {
       cargarProgresoGeneral();
+    }
+    if (tab === 'resultados' && !document.getElementById('resultados-quiz').childElementCount) {
+      cargarResultados();
     }
     if (tab === 'estudiantes' && !document.getElementById('cuentas-table').childElementCount) {
       cargarCuentas();
@@ -1349,6 +1374,83 @@
       URL.revokeObjectURL(url);
     }).catch(function(e) { if (e.message !== 'Sesión vencida') alert(e.message); });
   });
+
+  /* ---------- RESULTADOS POR CUESTIONARIO (S2) ----------
+     La API ya existe (`GET /api/profesor/quizzes` y
+     `/api/profesor/quizzes/{id}/participantes`); esto es la vista que faltaba.
+     Un cuestionario por vez y la tabla en la pestaña, como el resto del panel:
+     sin modal nuevo ni otra forma de navegar. */
+  var resultadosQuizzes = [];
+
+  function cargarResultados() {
+    mostrarLoading('resultados');
+    peticionPanel('/api/profesor/quizzes').then(function(lista) {
+      resultadosQuizzes = Array.isArray(lista) ? lista : [];
+      var select = document.getElementById('resultados-quiz');
+      select.innerHTML = '';
+      if (resultadosQuizzes.length === 0) {
+        document.getElementById('resultados-meta').textContent = '';
+        document.getElementById('resultados-table').innerHTML =
+          '<div class="empty-box">Todavía no hay cuestionarios. Crea uno en <a href="/profesor/quizzes/">Cuestionarios</a> y vuelve acá para ver quién respondió.</div>';
+        mostrarContenido('resultados');
+        return;
+      }
+      resultadosQuizzes.forEach(function(q) {
+        var opt = document.createElement('option');
+        opt.value = String(q.id);
+        opt.textContent = q.titulo + (q.publicado ? '' : ' (borrador)');
+        select.appendChild(opt);
+      });
+      select.value = String(resultadosQuizzes[0].id);
+      mostrarContenido('resultados');
+      cargarParticipantes();
+    }).catch(function(e) {
+      if (e && e.status === 401) return;
+      mostrarError('resultados', (e && e.message) || 'no se pudieron cargar los cuestionarios');
+    });
+  }
+
+  function cargarParticipantes() {
+    var select = document.getElementById('resultados-quiz');
+    var id = select.value;
+    if (!id) return;
+    mostrarLoading('resultados');
+    peticionPanel('/api/profesor/quizzes/' + encodeURIComponent(id) + '/participantes').then(function(datos) {
+      renderParticipantes(datos || {});
+      mostrarContenido('resultados');
+    }).catch(function(e) {
+      if (e && e.status === 401) return;
+      mostrarError('resultados', (e && e.message) || 'no se pudieron cargar los resultados');
+    });
+  }
+
+  function renderParticipantes(datos) {
+    var lista = Array.isArray(datos.participantes) ? datos.participantes : [];
+    var meta = document.getElementById('resultados-meta');
+    var contenedor = document.getElementById('resultados-table');
+    meta.textContent = lista.length + ' participante' + (lista.length === 1 ? '' : 's');
+    if (lista.length === 0) {
+      contenedor.innerHTML = '<div class="empty-box">Nadie respondió este cuestionario todavía.</div>';
+      return;
+    }
+    var html = '<table><thead><tr>' +
+      '<th>Estudiante</th><th>Grado</th><th>Intentos</th><th>Mejor puntaje</th><th>Último envío</th>' +
+    '</tr></thead><tbody>';
+    lista.forEach(function(p) {
+      var pct = Number(p.mejor_porcentaje || 0);
+      html += '<tr>' +
+        '<td><strong>' + escapeHTML(p.nombre) + '</strong><br><span class="form-hint">' + escapeHTML(p.usuario) + '</span></td>' +
+        '<td>' + escapeHTML(p.grado) + '</td>' +
+        '<td>' + escapeHTML(p.intentos) + '</td>' +
+        '<td><strong>' + pct + '%</strong>' + renderProgressBar(pct) + '</td>' +
+        '<td>' + formatearFecha(p.ultimo_enviado_en) + '</td>' +
+      '</tr>';
+    });
+    html += '</tbody></table>';
+    contenedor.innerHTML = html;
+  }
+
+  document.getElementById('resultados-quiz').addEventListener('change', cargarParticipantes);
 
   /* ---------- PETICIONES CON SESIÓN (T7/T9) ----------
      Igual que `fetchJSON`, pero tolera un 204 sin cuerpo: las rutas de

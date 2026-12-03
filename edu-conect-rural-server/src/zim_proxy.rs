@@ -33,6 +33,22 @@ pub struct ZimLibrary {
     pub default_key: String,
 }
 
+#[cfg(test)]
+impl ZimLibrary {
+    /// Biblioteca sin archivos cargados.
+    ///
+    /// La usan los tests HTTP de identidad, permisos y evaluaciones: no
+    /// ejercitan ZIM y no deben depender de que el nodo tenga `.zim` reales.
+    /// Vive bajo `cfg(test)` para que el binario de producción no arrastre
+    /// código muerto (S3).
+    pub fn vacia() -> Self {
+        Self {
+            zims: HashMap::new(),
+            default_key: String::new(),
+        }
+    }
+}
+
 /// Referencia compartida thread-safe
 pub type SharedZim = Arc<RwLock<ZimLibrary>>;
 

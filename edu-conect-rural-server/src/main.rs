@@ -2919,7 +2919,7 @@ fn guess_category(dir_name: &str) -> String {
 //  Tests del contrato de degradación (feature `zim` apagada)
 // ══════════════════════════════════════════════
 
-#[cfg(all(test, not(feature = "zim")))]
+#[cfg(test)]
 impl AppState {
     /// `AppState` utilizable en tests, sin efectos fuera de un directorio temporal.
     ///
@@ -2956,6 +2956,11 @@ impl AppState {
             frontend_path: dir.join("frontend").to_string_lossy().into_owned(),
             app_root: dir.clone(),
             paths,
+            // En Full no hay archivos ZIM que cargar en un test: la biblioteca
+            // vacía alcanza porque las pruebas de identidad, permisos y
+            // evaluaciones no tocan /zim (S3).
+            #[cfg(feature = "zim")]
+            zim: SharedZim::new(std::sync::RwLock::new(zim_proxy::ZimLibrary::vacia())),
             h264_encoder: "libx264",
             admin_login_limiter: std::sync::Arc::new(RateLimiter::new(5, 60)),
             login_limiter_cuenta: std::sync::Arc::new(RateLimiter::new(
@@ -2985,7 +2990,7 @@ impl AppState {
 /// fallaría por un motivo ajeno a lo que prueba. Cada petición de los helpers
 /// sale de una IP única; los tests del límite usan una IP fija a propósito para
 /// agotarlo.
-#[cfg(all(test, not(feature = "zim")))]
+#[cfg(test)]
 fn ip_de_prueba() -> SocketAddr {
     static SIGUIENTE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
     let n = SIGUIENTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3116,7 +3121,7 @@ mod http_degradacion {
 //  Tests HTTP de cuentas y roles (T3, S1-S6)
 // ══════════════════════════════════╡═══════════
 
-#[cfg(all(test, not(feature = "zim")))]
+#[cfg(test)]
 mod http_usuarios {
     use super::*;
     use axum::body::Body;
@@ -4595,7 +4600,7 @@ mod http_usuarios {
 //  Tests HTTP de intentos persistidos y nómina (T4-T5, S5, S13)
 // ══════════════════════════════════╡═══════════
 
-#[cfg(all(test, not(feature = "zim")))]
+#[cfg(test)]
 mod http_intentos {
     use super::*;
     use axum::body::Body;
@@ -5801,7 +5806,7 @@ mod http_intentos {
 //  Tests HTTP del alcance de `/admin` (T10)
 // ══════════════════════════════════════════════
 
-#[cfg(all(test, not(feature = "zim")))]
+#[cfg(test)]
 mod http_admin_alcance {
     use super::*;
     use axum::body::Body;
@@ -6050,7 +6055,7 @@ mod http_admin_alcance {
 //  por IP.
 // ══════════════════════════════════════════════
 
-#[cfg(all(test, not(feature = "zim")))]
+#[cfg(test)]
 mod http_login_limite {
     use super::*;
     use axum::body::Body;
@@ -6435,7 +6440,7 @@ mod http_login_limite {
 //  independiente de los dos ejes de `/api/login` y del de `/admin/login`.
 // ══════════════════════════════════════════════
 
-#[cfg(all(test, not(feature = "zim")))]
+#[cfg(test)]
 mod http_registro_limite {
     use super::*;
     use axum::body::Body;
@@ -6628,7 +6633,7 @@ mod http_registro_limite {
 //  tiene, y el rol que autoriza es siempre el de la base.
 // ══════════════════════════════════════════════
 
-#[cfg(all(test, not(feature = "zim")))]
+#[cfg(test)]
 mod http_autorizacion {
     use super::*;
     use axum::body::Body;

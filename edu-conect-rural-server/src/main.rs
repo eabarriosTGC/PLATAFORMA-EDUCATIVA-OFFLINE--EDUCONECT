@@ -1991,7 +1991,7 @@ async fn admin_crear_docente(
     let creado_por = user.id;
     state
         .db
-        .crear_usuario(&payload, Rol::Docente, creado_por)
+        .crear_usuario_con_clave_de_tercero(&payload, Rol::Docente, creado_por)
         .map(|u| (StatusCode::CREATED, Json(u)))
         .map_err(map_db_error)
 }
@@ -2043,7 +2043,7 @@ async fn profesor_crear_estudiante(
     let creado_por = user.id;
     state
         .db
-        .crear_usuario(&payload, Rol::Estudiante, creado_por)
+        .crear_usuario_con_clave_de_tercero(&payload, Rol::Estudiante, creado_por)
         .map(|u| (StatusCode::CREATED, Json(u)))
         .map_err(map_db_error)
 }
@@ -4057,6 +4057,58 @@ mod http_usuarios {
         assert_eq!(actualizada_por, Some(id_tras), "se audita al propio dueno");
 
         drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn alta_del_admin_deja_la_clave_como_temporal() {
+        // S1: la clave que elige el admin al dar el alta es ajena al docente y
+        // se trata igual que la que se reasigna despues. S12: el aviso del
+        // primer login es la mitad visible de esa marca.
+        let (state, dir) = AppState::for_test("usr-admin-alta-temporal");
+        let admin = token_admin(&state);
+        let router = app(state);
+
+        let (estado, cuerpo) = pedir(
+            &router,
+            "POST",
+            "/admin/usuarios",
+            Some(&admin),
+            Some(serde_json::json!({
+                "usuario": "docnuevo", "nombre": "Docente Nuevo", "password": "clave-del-admin"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::CREATED, "cuerpo: {cuerpo}");
+
+        let (estado, cuerpo) = intentar_login(&router, "docnuevo", "clave-del-admin").await;
+        assert_eq!(estado, StatusCode::OK, "cuerpo: {cuerpo}");
+        assert_eq!(
+            cuerpo["debe_cambiar_password"], true,
+            "la clave la puso el admin: el docente debe cambiarla (S1)"
+        );
+
+        // En cuanto elige la suya, el aviso se apaga.
+        let token = cuerpo["token"].as_str().expect("token").to_string();
+        let (estado, cuerpo) = pedir(
+            &router,
+            "PUT",
+            "/api/usuarios/me/credencial",
+            Some(&token),
+            Some(serde_json::json!({
+                "actual": "clave-del-admin", "nueva": "clave-propia-nueva"
+            })),
+        )
+        .await;
+        assert_eq!(estado, StatusCode::NO_CONTENT, "cuerpo: {cuerpo}");
+
+        let (estado, cuerpo) = intentar_login(&router, "docnuevo", "clave-propia-nueva").await;
+        assert_eq!(estado, StatusCode::OK, "cuerpo: {cuerpo}");
+        assert_eq!(
+            cuerpo["debe_cambiar_password"], false,
+            "ya eligio su propia clave: deja de ser temporal"
+        );
+
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -774,11 +774,44 @@ impl Database {
     /// admin que dio el alta, o `NULL` en el auto-registro. Un `usuario`
     /// duplicado es un error de validación con mensaje propio, no un error de
     /// SQLite filtrado al usuario.
+    ///
+    /// El auto-registro entra por acá: el alumno eligió su propia clave, así
+    /// que la cuenta nace sin la marca de credencial temporal. Las altas donde
+    /// la clave la pone un tercero (admin → docente, docente → alumno) usan
+    /// `crear_usuario_con_clave_de_tercero` (S1, S12).
     pub fn crear_usuario(
         &self,
         nuevo: &NuevoUsuario,
         rol: Rol,
         creado_por: Option<i64>,
+    ) -> Result<Usuario, DbError> {
+        self.crear_usuario_con_origen(nuevo, rol, creado_por, false)
+    }
+
+    /// Alta donde la contraseña inicial la eligió un tercero (admin → docente,
+    /// docente → alumno). La cuenta nace con la marca de credencial temporal
+    /// encendida: el primer login avisa que hay que cambiarla, igual que tras
+    /// una reasignación (S1, S12).
+    ///
+    /// La distinción no se puede deducir de `creado_por`: el admin del
+    /// dispositivo no tiene fila en `usuarios` y llega como `None`, igual que en
+    /// el auto-registro. Por eso la decide la ruta, que es la única que sabe
+    /// quién eligió la clave.
+    pub fn crear_usuario_con_clave_de_tercero(
+        &self,
+        nuevo: &NuevoUsuario,
+        rol: Rol,
+        creado_por: Option<i64>,
+    ) -> Result<Usuario, DbError> {
+        self.crear_usuario_con_origen(nuevo, rol, creado_por, true)
+    }
+
+    fn crear_usuario_con_origen(
+        &self,
+        nuevo: &NuevoUsuario,
+        rol: Rol,
+        creado_por: Option<i64>,
+        clave_ajena: bool,
     ) -> Result<Usuario, DbError> {
         let usuario = Self::normalizar_usuario(&nuevo.usuario)?;
         let nombre = Self::validar_nombre(&nuevo.nombre)?;
@@ -800,10 +833,22 @@ impl Database {
         let hash = Self::hashear_password(&nuevo.password)?;
 
         let conn = self.conn()?;
+        // Una sola regla para las tres rutas de alta: si el password no lo
+        // eligió el dueño, es temporal (S1, S12).
+        let emergencia = clave_ajena as i64;
         conn.execute(
-            "INSERT INTO usuarios (usuario, nombre, grado, idioma, rol, credencial_hash, creado_por) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![usuario, nombre, grado, idioma, rol.as_str(), hash, creado_por],
+            "INSERT INTO usuarios (usuario, nombre, grado, idioma, rol, credencial_hash, creado_por, credencial_emergencia) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                usuario,
+                nombre,
+                grado,
+                idioma,
+                rol.as_str(),
+                hash,
+                creado_por,
+                emergencia
+            ],
         )
         .map_err(|e| match &e {
             // UNIQUE(usuario): la credencial ya existe en el nodo.
@@ -2590,6 +2635,58 @@ mod tests {
             .crear_usuario(&nuevo("admin2", "Admin Dos", "clave1"), Rol::Docente, None)
             .expect("admin2 no es un nombre reservado");
         assert_eq!(creado.usuario, "admin2");
+        drop(db);
+        limpiar_db(&path);
+    }
+
+    #[test]
+    fn test_alta_por_un_tercero_deja_la_clave_como_temporal() {
+        let (db, path) = db_con_usuarios("usr-alta-tercero");
+        // Quien da el alta existe de verdad: `creado_por` tiene clave foranea.
+        let gestor = db
+            .crear_usuario(&nuevo("gestor", "Gestor", "abcd"), Rol::Docente, None)
+            .unwrap();
+        let autor = Some(gestor.id);
+
+        // admin -> docente (S1): la clave inicial no la eligio el duenio.
+        db.crear_usuario_con_clave_de_tercero(
+            &nuevo("docente9", "Docente Nueve", "abcd"),
+            Rol::Docente,
+            autor,
+        )
+        .unwrap();
+        let docente = db.autenticar_usuario("docente9", "abcd").unwrap();
+        assert!(
+            docente.debe_cambiar_password,
+            "la clave que pone el admin es temporal (S1)"
+        );
+
+        // docente -> alumno: mismo criterio, no dos reglas distintas.
+        db.crear_usuario_con_clave_de_tercero(
+            &nuevo("alumno9", "Alumno Nueve", "abcd"),
+            Rol::Estudiante,
+            autor,
+        )
+        .unwrap();
+        let alumno = db.autenticar_usuario("alumno9", "abcd").unwrap();
+        assert!(
+            alumno.debe_cambiar_password,
+            "la clave que pone el docente es temporal"
+        );
+
+        // El auto-registro no cambia: la clave la eligio el propio alumno.
+        db.crear_usuario(
+            &nuevo("alumno10", "Alumno Diez", "abcd"),
+            Rol::Estudiante,
+            None,
+        )
+        .unwrap();
+        let propio = db.autenticar_usuario("alumno10", "abcd").unwrap();
+        assert!(
+            !propio.debe_cambiar_password,
+            "una clave elegida por el alumno no es temporal (S12)"
+        );
+
         drop(db);
         limpiar_db(&path);
     }

@@ -1072,6 +1072,26 @@ mod tests_raices {
         d
     }
 
+    /// Raíz de entorno simulada (`HOME`, `XDG_DATA_HOME`, `ProgramData`,
+    /// `LOCALAPPDATA`), **absoluta en la plataforma que corre el test**, derivada
+    /// del directorio propio del test.
+    ///
+    /// No se usan literales POSIX como `/home/alumno`: en Windows una ruta que
+    /// empieza por `/` no es absoluta (le falta la unidad), así que
+    /// `resolver_data_dir` la absolutiza contra el CWD y le antepone `C:`.
+    /// Comparar eso contra el literal falla por la unidad y el separador, no por
+    /// la base elegida. Entrada y esperado salen del mismo `join`, así que la
+    /// aserción vuelve a ser sobre **qué base se eligió** (XDG, el perfil,
+    /// PROGRAMDATA, LOCALAPPDATA) y no sobre el separador de la plataforma.
+    fn raiz(base: &std::path::Path, partes: &[&str]) -> PathBuf {
+        partes.iter().fold(base.to_path_buf(), |p, c| p.join(c))
+    }
+
+    /// La misma ruta como valor de variable de entorno.
+    fn variable(ruta: &std::path::Path) -> String {
+        ruta.to_string_lossy().into_owned()
+    }
+
     // ── APP_ROOT ────────────────────────────────────────────────────
 
     #[test]
@@ -1148,12 +1168,14 @@ mod tests_raices {
     #[test]
     fn data_dir_linux_usuario_usa_xdg_data_home() {
         let cwd = temp("data-linux-xdg");
+        let perfil = raiz(&cwd, &["perfil"]);
+        let xdg = raiz(&perfil, &["xdg"]);
         let mut e = entorno(So::Linux, false);
-        e.xdg_data_home = Some("/perfil/xdg".into());
-        e.home = Some("/perfil".into());
+        e.xdg_data_home = Some(variable(&xdg));
+        e.home = Some(variable(&perfil));
         assert_eq!(
             resolver_data_dir(None, &e, &cwd).expect("resolver"),
-            PathBuf::from("/perfil/xdg/educonect"),
+            raiz(&xdg, &["educonect"]),
             "XDG_DATA_HOME gana sobre HOME"
         );
         let _ = std::fs::remove_dir_all(&cwd);
@@ -1162,11 +1184,12 @@ mod tests_raices {
     #[test]
     fn data_dir_linux_usuario_sin_xdg_usa_el_perfil() {
         let cwd = temp("data-linux-home");
+        let perfil = raiz(&cwd, &["home", "alumno"]);
         let mut e = entorno(So::Linux, false);
-        e.home = Some("/home/alumno".into());
+        e.home = Some(variable(&perfil));
         assert_eq!(
             resolver_data_dir(None, &e, &cwd).expect("resolver"),
-            PathBuf::from("/home/alumno/.local/share/educonect")
+            raiz(&perfil, &[".local", "share", "educonect"])
         );
         let _ = std::fs::remove_dir_all(&cwd);
     }
@@ -1190,12 +1213,14 @@ mod tests_raices {
     #[test]
     fn data_dir_windows_usuario_usa_local_app_data() {
         let cwd = temp("data-win-usuario");
+        let local = raiz(&cwd, &["perfil", "AppData", "Local"]);
+        let program_data = raiz(&cwd, &["ProgramData"]);
         let mut e = entorno(So::Windows, false);
-        e.local_app_data = Some("/perfil/AppData/Local".into());
-        e.program_data = Some("/ProgramData".into());
+        e.local_app_data = Some(variable(&local));
+        e.program_data = Some(variable(&program_data));
         assert_eq!(
             resolver_data_dir(None, &e, &cwd).expect("resolver"),
-            PathBuf::from("/perfil/AppData/Local/EduConect")
+            raiz(&local, &["EduConect"])
         );
         let _ = std::fs::remove_dir_all(&cwd);
     }
@@ -1203,12 +1228,14 @@ mod tests_raices {
     #[test]
     fn data_dir_windows_servicio_usa_program_data() {
         let cwd = temp("data-win-servicio");
+        let local = raiz(&cwd, &["perfil", "AppData", "Local"]);
+        let program_data = raiz(&cwd, &["ProgramData"]);
         let mut e = entorno(So::Windows, true);
-        e.local_app_data = Some("/perfil/AppData/Local".into());
-        e.program_data = Some("/ProgramData".into());
+        e.local_app_data = Some(variable(&local));
+        e.program_data = Some(variable(&program_data));
         assert_eq!(
             resolver_data_dir(None, &e, &cwd).expect("resolver"),
-            PathBuf::from("/ProgramData/EduConect")
+            raiz(&program_data, &["EduConect"])
         );
         let _ = std::fs::remove_dir_all(&cwd);
     }
@@ -1216,16 +1243,25 @@ mod tests_raices {
     #[test]
     fn data_dir_declarada_gana_en_todas_las_plataformas() {
         let cwd = temp("data-declarada");
+        let declarada = raiz(&cwd, &["datos", "educonect"]);
+        let declarada_var = variable(&declarada);
+        // Cada base por defecto de la tabla es distinta de `declarada`: si la
+        // resolución ignorara DATA_DIR, la comparación falla con la base
+        // equivocada de esa plataforma.
+        let perfil = raiz(&cwd, &["perfil"]);
+        let xdg = raiz(&cwd, &["xdg"]);
+        let program_data = raiz(&cwd, &["ProgramData"]);
+        let local = raiz(&cwd, &["Local"]);
         for so in [So::Linux, So::Windows, So::Otro] {
             for es_servicio in [true, false] {
                 let mut e = entorno(so, es_servicio);
-                e.home = Some("/perfil".into());
-                e.xdg_data_home = Some("/xdg".into());
-                e.program_data = Some("/ProgramData".into());
-                e.local_app_data = Some("/Local".into());
+                e.home = Some(variable(&perfil));
+                e.xdg_data_home = Some(variable(&xdg));
+                e.program_data = Some(variable(&program_data));
+                e.local_app_data = Some(variable(&local));
                 assert_eq!(
-                    resolver_data_dir(Some("/datos/educonect"), &e, &cwd).expect("resolver"),
-                    PathBuf::from("/datos/educonect"),
+                    resolver_data_dir(Some(&declarada_var), &e, &cwd).expect("resolver"),
+                    declarada,
                     "{so:?} servicio={es_servicio}: DATA_DIR declarada debe ganar"
                 );
             }

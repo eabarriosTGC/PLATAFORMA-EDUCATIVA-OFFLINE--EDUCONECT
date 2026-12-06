@@ -58,3 +58,12 @@ resultados reales— no se corrió (`E2E_ADMIN_PASSWORD`).
 9. **El arranque del servidor para e2e no tiene control negativo versionado.** Sus tres salidas (0/1/2)
    se probaron a mano, pero no hay `tests/e2e/autoprueba-arrancar-servidor.sh` como los
    `tests/docker/autoprueba-*.sh`. Una sonda sin control negativo no deja probado que pueda fallar.
+
+### Estado de la revisión nativa
+
+10. **`4075b09` y `1bca6c6` se publicaron sin revisión nativa**, por decisión explícita del humano
+    (`gentle-ai review mode disable --scope clone`; el global sigue `on`). La revisión estaba debida
+    (riesgo alto) y llegó a arrancar, pero no pudo ejecutar ningún revisor: falta la entrada
+    `review-risk` en el routing global de modelos. Lineage abierto y sin artefactos:
+    `review-7c474f1768a5c87c`. Desbloquearla exige asignar ese modelo y reiniciar Pi. Ver `L9` de
+    `tasks/cierre-v1-tres-ajustes.md`.

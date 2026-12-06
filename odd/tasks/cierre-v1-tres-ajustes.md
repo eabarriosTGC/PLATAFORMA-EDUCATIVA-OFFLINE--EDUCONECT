@@ -240,6 +240,58 @@ pero si reaparece en CI, `E2E_PLAZO` la agranda y la salida dice exactamente dó
 (`tests/e2e/autoprueba-arrancar-servidor.sh`, como los `tests/docker/autoprueba-*.sh`). Sus tres salidas se
 probaron a mano. Es la unidad siguiente si se quiere el mismo rigor que las sondas de Docker.
 
+**L9 — El candidato entra SIN revisión nativa, por decisión del humano (2026-12-06).**
+
+T6 se commiteó (`4075b09`, `1bca6c6`) y el guard de entrega lo frenó, con razón: `assess` lo marcó
+**riesgo alto** (`executable_mode` en el script nuevo, `process_boundary`, `shell_source` en el workflow)
+y `reviewDue: true`. Eso es correcto: toca el pipeline de entrega.
+
+La revisión **arrancó** y no pudo correr:
+
+| Dato | Valor |
+|---|---|
+| Lineage | `review-7c474f1768a5c87c` |
+| Estado | `reviewing`, tier `high`, generación 1 |
+| Lentes | `review-risk`, `review-resilience`, `review-reliability` |
+| Congelado | 610 líneas, presupuesto de corrección 200 |
+| Corridas de revisor | **0** — `prepared_reviewers: 0, submitted_reviewers: 0` |
+
+**Causa, idéntica en cuatro envíos:** `reviewer-config-invalid` — «no model is configured for
+review-risk (routing source: global effective routing, saved store `~/.pi/gentle-ai/models.json`); the
+review-risk entry is missing».
+
+Diagnóstico realizado, todo sin tocar la config (que está vedada para el modelo: *«Permission
+configuration is human-controlled»*):
+
+- `gentle-ai sync --agent pi` → «no managed sync actions needed». No materializa routing.
+- El CLI no expone el routing efectivo: `gentle-ai routing` no existe.
+- La clave esperada es exactamente `review-risk` (`lib/review-host-relay.ts:604`), así que no es un
+  problema de nombre. Hay prueba del caso «un perfil fijado no se rellena con `models.json`»
+  (`tests/review-host-relay-routing.test.ts:1166`), pero el error nombra la fuente **global**, no un perfil.
+- Un envío fue rechazado por **error de transcripción del padre** (un `baseTree` mal copiado), no por el
+  proveedor. Corregido; el grupo pasó la validación y volvió a fallar por la misma config.
+
+**Decisión del humano:** desactivar RDD en este clon para entregar.
+
+```
+gentle-ai review mode disable --scope clone
+→ receipt-driven development: off (decided by clone_local); global: on
+```
+
+**Consecuencia, escrita para que nadie la lea como un olvido:** este candidato se publica **sin**
+revisión nativa. No hubo veredicto de las tres lentes, ni refuter, ni cierre aprobado, ni autoridad
+quemada. El lineage `review-7c474f1768a5c87c` queda abierto y sin artefactos de revisor.
+
+**Lo que sí respalda estos commits** es la verificación del padre, ejecutada: `cargo fmt --check` limpio,
+`cargo check --all-targets` exit 0, los 46 tests e2e en verde contra el servidor que arranca el script,
+el script fallando en voz alta con binario inexistente (exit 2, sin `env.sh`), el YAML parseado, la clave
+de cache idéntica a la del job `test`, y los jobs nuevos sin `env:` a nivel de job. Eso no reemplaza una
+revisión de terceros: es lo que hay.
+
+**Qué desbloquearía la revisión:** una entrada `review-risk` en `~/.pi/gentle-ai/models.json` (con
+`model` y `thinking`) más un reinicio de Pi, porque el routing se materializa al arrancar. Después: STATUS
+fresco sobre el lineage y el binding reofrecido.
+
 **Cobertura de la prueba — límite declarado:** el CI **no ejecuta la suite e2e**. `ci.yml` no tiene
 `node`, `npm` ni Playwright: corre `cargo` y los jobs de Docker, y nada más. La prueba de esta unidad, y
 las otras diecisiete de `tests/e2e/`, sólo corren cuando alguien las corre a mano. Consecuencia honesta:

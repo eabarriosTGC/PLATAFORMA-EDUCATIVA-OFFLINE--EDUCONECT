@@ -15,6 +15,8 @@
 
 **S4.** «No hace falta rediseñar lo que ya tienes ni agregar más funcionalidades por ahora. Estamos cerrando esta primera versión educativa.»
 
+**S5.** «Respecto al panel de resultados, queda pendiente la validación en navegador. También comprobaremos que cambiar rápidamente de cuestionario no mezcle resultados y que la información se actualice correctamente.»
+
 ---
 
 ## Tasks
@@ -25,6 +27,7 @@
 | T1 | S1 | Marcar como temporal la clave que pone un tercero al crear la cuenta: `crear_usuario_con_clave_de_tercero` en `src/db.rs`, usado por `admin_crear_docente` y `profesor_crear_estudiante`; el auto-registro sigue con `crear_usuario`. Dos tests RED/GREEN (db y HTTP) | inline | `537e663` | **CUMPLIDA** — `src/db.rs:800`; usado en `src/main.rs:1994` y `:2046`. Validada por el compañero (L5) |
 | T2 | S2 | Pestaña «Resultados» en `static/profesor.html`: selector de cuestionario + tabla de participantes, reutilizando `peticionPanel`, `mostrarLoading/Error/Contenido` y `renderProgressBar` | inline | `02d2b64` | **CUMPLIDA en código** — `static/profesor.html:519` pestaña, `:627`, `:1385` `cargarResultados`, `:1418` `participantes`. **Falta la validación en navegador** (L5) |
 | T3 | S3 | `for_test` e `ip_de_prueba` pasan a `#[cfg(test)]`; los seis módulos con las 54 pruebas pierden el `not(feature = "zim")`; `ZimLibrary::vacia()` bajo `cfg(test)` alimenta el campo `zim` en Full. `http_degradacion` (3 pruebas del 503 sin ZIM) sigue gated | inline | `72224e6` | **CUMPLIDA en código**, pero **destapó un error de tipos en Full** (L5) |
+| T4 | S5 | Carrera en la pestaña Resultados: `cargarParticipantes` no descarta respuestas viejas, así que cambiar de cuestionario con una petición en vuelo deja la tabla con los datos del anterior. Token de petición en el `.then` y en el `.catch`, más una prueba e2e que retrasa la primera respuesta y exige que la tabla muestre el segundo cuestionario | inline | `5609353` | **CUMPLIDA** — ver `L6` |
 
 ---
 
@@ -112,3 +115,42 @@ línea del proyecto. Tampoco hay `libzim8` en AUR. La vía con paridad es el con
 (`libzim8` 8.1.1) o el target `full` del propio `Dockerfile`. Requisito adicional en este host: Docker
 no tiene red por bridge (`failed to add the host <=> sandbox pair interfaces`), hay que usar
 `--network=host`.
+
+**L6 — T4: la carrera de «Resultados» era real, y está cerrada (2026-12-06).**
+
+S5 pedía comprobar que cambiar rápido de cuestionario no mezcle resultados. La comprobación no era
+sólo manual: `cargarParticipantes` pedía los participantes y pintaba la respuesta **sin verificar que la
+selección siguiera siendo la misma**. Con una petición en vuelo, la respuesta vieja llegaba después y
+dejaba la tabla del cuestionario anterior sobre el selector nuevo; el `catch` tenía el mismo defecto, así
+que un error viejo tapaba la tabla del cuestionario elegido.
+
+**Arreglo:** contador monótono `peticionParticipantes`. Cada petición guarda su token y el `.then` y el
+`.catch` descartan su resultado si el token ya no es el vigente. El token se incrementa **antes** de
+`mostrarLoading`, para que la petición nueva invalide a la anterior mientras ambas están en curso. Sin
+`AbortController`, sin cambios de API, sin tocar Rust.
+
+**Prueba:** `tests/e2e/resultados-por-cuestionario.spec.js`, 3 tests. No usa datos del servidor: siembra
+un token de mentira en `sessionStorage` e intercepta `/api/profesor/**` con Playwright, con A retrasada
+700 ms y B inmediata. Cubre la respuesta vieja, el error viejo y el camino normal.
+
+| Verificación | Resultado |
+|---|---|
+| RED con el código original: tabla | mostraba `ALUMNO-DE-A` con B seleccionado |
+| RED con el código original: error | el `error-box` de A tapaba la tabla de B |
+| Camino normal, antes y después | pasa igual: no hay cambio de comportamiento observable |
+| GREEN | 3/3, estable con `--repeat-each=3` (9/9) |
+| Verificación del padre contra el binario real | `/health` OK, el HTML servido contiene el arreglo, 3/3 en verde |
+
+**Hallazgo de método que conviene no repetir:** la secuencia obvia del test —abrir la pestaña, esperar a
+que A se pinte y recién ahí elegir B— **no reproduce la carrera**, porque para entonces no queda
+petición en vuelo y el test pasa contra el código con el defecto. Hay que elegir B **mientras** la
+petición de A sigue en curso, y para eso el test usa señales del arnés (la petición de A salió, su
+respuesta llegó) en lugar de esperas a ojo.
+
+**Gotcha de desarrollo:** `/profesor/` sirve `static/profesor.html` con `include_str!`
+(`src/main.rs:1131`), así que editar ese HTML **exige recompilar**: sin rebuild el binario sigue
+sirviendo la copia embebida y el arreglo parece no hacer nada.
+
+**Lo que sigue pendiente de S5:** la validación en navegador con el flujo real (login de docente y datos
+reales del servidor, `E2E_ADMIN_PASSWORD`). Lo cubierto acá es el comportamiento del panel frente a
+respuestas fuera de orden, no el flujo completo contra la base.

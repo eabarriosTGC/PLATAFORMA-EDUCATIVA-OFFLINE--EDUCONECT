@@ -10,7 +10,7 @@ encabezados y tablas desactualizados; se reconciliaron todos y cada uno registra
 |---|---|---|
 | `tasks/usuarios-roles-y-alta.md` | **CERRADA** — 225/225 (73 lib + 136 bin + 13 arranque + 3 integración) | Fuera de la unidad: revisión de los tres que exige `S3` sobre `src/models.rs` y migraciones; cierre formal de los tres tramos sin aprobación nativa (`L12`) |
 | `tasks/ajustes-post-revision.md` | **CERRADA** — A1–A7 en el código y verificados | Parte 4: `progreso` con texto libre, admin sin nombre en la auditoría, `propietario` históricos |
-| `tasks/cierre-v1-tres-ajustes.md` | **T1–T3 en código** | Job `con-zim` del CI (tras el arreglo del `RwLock`), y validación en navegador de «Resultados» + no-mezcla al cambiar de cuestionario |
+| `tasks/cierre-v1-tres-ajustes.md` | **T1–T4 CUMPLIDAS** — CI verde en `default`, `con-zim` y `docker` | Validación en navegador con login real de docente y datos del servidor (`E2E_ADMIN_PASSWORD`) |
 | `tasks/fase0-estabilizacion.md` | **PARCIAL** — 6 cumplidas, 2 parciales, 2 abiertas | T5 y T6 abiertas; T2 y T8 parciales |
 | `tasks/d05-perfiles-docker.md` | **PARCIAL** — D-05a, D-05b y D-05c entregadas | T4, T5 y T6 (contrato de capacidades sin implementar) |
 
@@ -45,7 +45,7 @@ encabezados y tablas desactualizados; se reconciliaron todos y cada uno registra
 
 ### Verificación que necesita otro entorno
 
-6. **Pata Full del CI (`con-zim`)** y **validación en navegador** de la pestaña «Resultados». En esta
-   máquina no se puede: faltan `libzim`, `libxapian` y `libicu` (`pkg-config --exists libzim` falla), y no
-   hay navegador automatizado contra un servidor levantado.
+6. **Validación del panel con login real** (T4 de `cierre-v1`): la carrera de respuestas fuera de orden
+ya está cerrada y pineada con e2e, pero el flujo completo —login de docente contra la base y consulta de
+resultados reales— no se corrió (`E2E_ADMIN_PASSWORD`).
 7. **Arranque nativo en Windows** (T8 de `fase0`): sólo hay evidencia bajo Wine y la VM es RDP sin WinRM.

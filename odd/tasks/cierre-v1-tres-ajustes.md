@@ -292,6 +292,33 @@ revisión de terceros: es lo que hay.
 `model` y `thinking`) más un reinicio de Pi, porque el routing se materializa al arrancar. Después: STATUS
 fresco sobre el lineage y el binding reofrecido.
 
+**L10 — El job `e2e` corrió de verdad en el runner (2026-12-06).**
+
+Run `47692304119` sobre `1bca6c6`. Resultado de los cinco jobs: `test (default)` ✅, `test (con-zim)` ✅,
+`docker` ✅, **`e2e` ✅**, `e2e-catalogo` **skipped** (así está diseñado: sólo `schedule` o
+`workflow_dispatch`).
+
+Lo que el log del job `e2e` demuestra, y que `L8` había dejado como «sólo puede decirlo el runner»:
+
+| Comprobación | Observado |
+|---|---|
+| Montaje del `APP_ROOT` | `static/` y `modulos/` enlazados; `frontend/` omitido porque `dashboard/out` no existe en el checkout — el script lo maneja sin fallar |
+| Puerto | eligió `127.0.0.1:8080` por estar libre |
+| Secretos efímeros | `JWT_SECRET` 64 caracteres, `ADMIN_INITIAL_PASSWORD` 32, generados en el runner |
+| Arranque | `health → 200` con espera acotada |
+| Pruebas | **`46 passed (27.2s)`** |
+| `npm ci` + Playwright en Ubuntu | funcionaron |
+| Servidor vivo entre pasos | sí: lo levantó un paso y lo consumió el siguiente |
+
+**Un verde de job no prueba nada por sí solo; esto sí:** el conteo es 46, exactamente el subconjunto
+diseñado, y no cero. Un job que no ejecuta pruebas también sale verde, y este repositorio ya pagó ese
+error una vez con el job `docker`.
+
+**Lo que sigue sin ejecutarse nunca:** `e2e-catalogo` (sus 61 tests sólo corren por schedule semanal o a
+pedido; el `skipped` es correcto y no es evidencia de que funcione), y la subida del artefacto de
+Playwright, que sólo se dispara `if: failure()` y por tanto no se ejerció. La clave de cache de cargo
+coincide con la del job `test`, pero que *enganche* no lo medí: se infiere de la clave, no del tiempo.
+
 **Cobertura de la prueba — límite declarado:** el CI **no ejecuta la suite e2e**. `ci.yml` no tiene
 `node`, `npm` ni Playwright: corre `cargo` y los jobs de Docker, y nada más. La prueba de esta unidad, y
 las otras diecisiete de `tests/e2e/`, sólo corren cuando alguien las corre a mano. Consecuencia honesta:

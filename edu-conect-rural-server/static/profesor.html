@@ -1410,15 +1410,24 @@
     });
   }
 
+  /* T4/S5: cambiar de cuestionario con una petición en vuelo no puede dejar la
+     tabla con los datos del anterior. Cada petición se numera y sólo la última
+     tiene derecho a escribir en el DOM: la respuesta (o el error) de una petición
+     que ya fue reemplazada se descarta en silencio. */
+  var peticionParticipantes = 0;
+
   function cargarParticipantes() {
     var select = document.getElementById('resultados-quiz');
     var id = select.value;
     if (!id) return;
+    var token = ++peticionParticipantes;
     mostrarLoading('resultados');
     peticionPanel('/api/profesor/quizzes/' + encodeURIComponent(id) + '/participantes').then(function(datos) {
+      if (token !== peticionParticipantes) return;
       renderParticipantes(datos || {});
       mostrarContenido('resultados');
     }).catch(function(e) {
+      if (token !== peticionParticipantes) return;
       if (e && e.status === 401) return;
       mostrarError('resultados', (e && e.message) || 'no se pudieron cargar los resultados');
     });

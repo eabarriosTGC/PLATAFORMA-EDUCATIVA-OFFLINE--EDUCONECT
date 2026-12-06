@@ -30,6 +30,7 @@
 | T4 | S5 | Carrera en la pestaña Resultados: `cargarParticipantes` no descarta respuestas viejas, así que cambiar de cuestionario con una petición en vuelo deja la tabla con los datos del anterior. Token de petición en el `.then` y en el `.catch`, más una prueba e2e que retrasa la primera respuesta y exige que la tabla muestre el segundo cuestionario | inline | `5609353` | **CUMPLIDA** — ver `L6` |
 | T5 | S5 | Validación con **login real** de la suite e2e: servidor con datos reales y `E2E_ADMIN_PASSWORD`, midiendo qué spec pasa y qué necesita cada una. Es el insumo para decidir qué corre en CI | inline | — | **CUMPLIDA** — 107/107; ver `L7` |
 | T6 | S5 | Llevar e2e a CI: job con binario release, servidor real y secretos efímeros, más un script reproducible que arme el `APP_ROOT` que la suite necesita. `module-catalog` (6,4 min, 79 % del tiempo) queda fuera del PR y corre por schedule | `tests/e2e/arrancar-servidor.sh`, `.github/workflows/ci.yml` | `4075b09` | **CUMPLIDA** — ver `L8` |
+| T7 | S5 | Tres hallazgos informativos de la revisión nativa aprobada de `5609353`: (a) el test de la carrera depende de retardos fijos y puede pasar sin ejercitar la guarda; (b) el `trap` espera SIGTERM sin techo y puede colgar el script; (c) el `env.sh` no escapa la contraseña admin que pasa el llamante. Corrección con gate determinista, SIGTERM→SIGKILL acotado y quoting seguro | `tests/e2e/resultados-por-cuestionario.spec.js`, `tests/e2e/arrancar-servidor.sh` | `17be16b`, `62b9c2b` | **CUMPLIDA** — ver `L11` |
 
 ---
 
@@ -318,6 +319,28 @@ error una vez con el job `docker`.
 pedido; el `skipped` es correcto y no es evidencia de que funcione), y la subida del artefacto de
 Playwright, que sólo se dispara `if: failure()` y por tanto no se ejerció. La clave de cache de cargo
 coincide con la del job `test`, pero que *enganche* no lo medí: se infiere de la clave, no del tiempo.
+
+**L11 — T7: el bucle de revisión se cerró en dos vueltas (2026-12-06).**
+
+La revisión nativa de `5609353` (lineage `review-0538c74a8dc7d45c`, **aprobada**) dejó cinco hallazgos
+informativos; T7 los corrige. La revisión de `17be16b` (lineage `review-79b570de13326071`, **aprobada**)
+dejó dos más, que resultaron ser el mismo defecto y se cerraron en `62b9c2b`. Revisores
+`deepseek/deepseek-flash` vía `pi_host_relay`, dos corridas por vuelta (170-230 s cada una).
+
+| Hallazgo | Corrección | Verificación observada |
+|---|---|---|
+| `env.sh` sin escapar (R3-003/R4-001) | `cita_env` aplica la secuencia POSIX `'\''`; se escapa en vez de rechazar porque el producto sólo exige longitud (`config.rs:30`) | Con `clave'; echo INYECTADO; echo 'x`: el script viejo imprime **INYECTADO** y sale 0; el nuevo deja el valor exacto y **no ejecuta nada** |
+| `trap` sin techo (R3-002) | SIGTERM → `E2E_APAGADO_PLAZO` (5 s) → SIGKILL → `wait` que sólo recolecta | Servidor que ignora SIGTERM: antes **colgaba** (`timeout 20` → 124), ahora **exit 1 en 4 s** |
+| Test con retardos fijos (R3-001/R4-002) | Compuerta liberada **después** de elegir B, y espera observable de que el navegador terminó de leer el cuerpo; cero tiempos fijos en el camino crítico | RED contra el binario sin guarda: la tabla muestra `ALUMNO-DE-A` con B elegido. **Repetido con 6 busy-loops en 2 núcleos: falla igual** |
+| Instrumentación sólo al cumplirse (R3-001/R4-001 de la 2.ª vuelta) | `62b9c2b`: se anota la URL cuando la lectura termina, se cumpla o falle | `--repeat-each=3`: **9 passed (12.6 s)**, la rama de error en ~0,8 s por corrida, sin colgarse |
+
+**Lectura honesta del bucle:** cada corrección generó hallazgos nuevos sobre el arreglo. Se cortó acá
+porque el residuo era instrumentación de test, no comportamiento del producto, y ya estaba pineado. Un
+tercer ciclo sobre la misma superficie sería ceremonia, no rigor.
+
+**Deuda que queda anotada de esta vuelta:** `diagnostico()` de `arrancar-servidor.sh` dice «sigue vivo,
+pero no respondió `/health`» en la rama de `/api/modulos` aunque el proceso esté vivo y `/health` haya
+respondido. Es texto previo, ajeno a los tres hallazgos, y no se tocó.
 
 **Cobertura de la prueba — límite declarado:** el CI **no ejecuta la suite e2e**. `ci.yml` no tiene
 `node`, `npm` ni Playwright: corre `cargo` y los jobs de Docker, y nada más. La prueba de esta unidad, y

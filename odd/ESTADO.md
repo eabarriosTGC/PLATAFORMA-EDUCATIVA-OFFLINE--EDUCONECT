@@ -10,7 +10,7 @@ encabezados y tablas desactualizados; se reconciliaron todos y cada uno registra
 |---|---|---|
 | `tasks/usuarios-roles-y-alta.md` | **CERRADA** — 225/225 (73 lib + 136 bin + 13 arranque + 3 integración) | Fuera de la unidad: revisión de los tres que exige `S3` sobre `src/models.rs` y migraciones; cierre formal de los tres tramos sin aprobación nativa (`L12`) |
 | `tasks/ajustes-post-revision.md` | **CERRADA** — A1–A7 en el código y verificados | Parte 4: `progreso` con texto libre, admin sin nombre en la auditoría, `propietario` históricos |
-| `tasks/cierre-v1-tres-ajustes.md` | **T1–T6 CUMPLIDAS** — CI verde en `default`, `con-zim` y `docker`; e2e entra al pipeline | Primera corrida real de los jobs `e2e` y `e2e-catalogo` en el runner (el YAML no se puede ejecutar acá) |
+| `tasks/cierre-v1-tres-ajustes.md` | **T1–T7 CUMPLIDAS** — CI verde en `default`, `con-zim` y `docker`; e2e en el pipeline; dos revisiones nativas aprobadas | Primera corrida real de `e2e-catalogo` (sólo schedule o dispatch) |
 | `tasks/fase0-estabilizacion.md` | **PARCIAL** — 6 cumplidas, 2 parciales, 2 abiertas | T5 y T6 abiertas; T2 y T8 parciales |
 | `tasks/d05-perfiles-docker.md` | **PARCIAL** — D-05a, D-05b y D-05c entregadas | T4, T5 y T6 (contrato de capacidades sin implementar) |
 

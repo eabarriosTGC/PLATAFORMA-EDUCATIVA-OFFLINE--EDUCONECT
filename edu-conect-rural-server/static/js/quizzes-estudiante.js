@@ -17,10 +17,70 @@
   function api(ruta, opciones) {
     return fetch(ruta, opciones).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (body) {
-        if (!r.ok) throw new Error(body.error || 'No se pudo completar la operación');
+        if (!r.ok) {
+          var error = new Error(body.error || 'No se pudo completar la operación');
+          error.status = r.status;
+          throw error;
+        }
         return body;
       });
     });
+  }
+  /** Abre el login del alumno (js/state.js) si está disponible. */
+  function pedirLogin(mensaje) {
+    if (typeof abrirLoginEstudiante === 'function') abrirLoginEstudiante(mensaje);
+  }
+  function cabecerasSesion() {
+    var cabeceras = { 'Content-Type': 'application/json' };
+    var token = typeof tokenEstudiante === 'function' ? tokenEstudiante() : '';
+    if (token) cabeceras.Authorization = 'Bearer ' + token;
+    return cabeceras;
+  }
+  function claveIdempotencia() {
+    if (typeof nuevaClaveIdempotencia === 'function') return nuevaClaveIdempotencia();
+    return 'cli-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  }
+  /** Aviso en el propio cuestionario: sin sesión, el intento no se guarda (S13). */
+  function avisarSesion() {
+    if (document.getElementById('quiz-sesion-aviso')) return;
+    var aviso = document.createElement('div');
+    aviso.id = 'quiz-sesion-aviso';
+    aviso.className = 'quiz-session-warning';
+    aviso.setAttribute('role', 'alert');
+    aviso.innerHTML = '<p>Necesitas entrar con tu usuario y contraseña para guardar tu intento. ' +
+      'Tu sesión no está abierta o se cerró.</p>' +
+      '<button class="quiz-primary" id="quiz-sesion-entrar" type="button">Entrar de nuevo</button>';
+    player.insertBefore(aviso, player.firstChild);
+    var boton = document.getElementById('quiz-sesion-entrar');
+    if (boton) boton.onclick = function () {
+      pedirLogin('Entra con tu usuario y contraseña para guardar tu intento.');
+    };
+  }
+  /**
+   * R3-004: si el envío sale bien, el aviso de «tu sesión no está abierta» ya no
+   * dice la verdad: se retira para que el resultado no siga afirmándolo.
+   */
+  function quitarAvisoSesion() {
+    var aviso = document.getElementById('quiz-sesion-aviso');
+    if (aviso && typeof aviso.remove === 'function') aviso.remove();
+  }
+  /**
+   * S17: el docente dejó la actividad en un solo intento y ya se usó. No es una
+   * caída de red: se muestra el mensaje del servidor tal cual y se cierra el
+   * formulario sin ofrecer «Intentar de nuevo», porque volvería a fallar.
+   */
+  function avisarSinIntentos(mensaje) {
+    var form = document.getElementById('quiz-form');
+    if (!form) {
+      alert(mensaje);
+      return;
+    }
+    form.querySelectorAll('input,select,button').forEach(function (n) { n.disabled = true; });
+    form.insertAdjacentHTML('beforeend', '<div class="quiz-result"><strong>' +
+      texto(mensaje || 'Ya no te quedan intentos en esta actividad') + '</strong>' +
+      '<div class="quiz-actions" style="justify-content:center">' +
+      '<button class="quiz-secondary" id="quiz-finish" type="button">Volver al catálogo</button></div></div>');
+    document.getElementById('quiz-finish').onclick = mostrarCatalogo;
   }
   function mostrarCatalogo() {
     player.hidden = true;
@@ -67,7 +127,13 @@
     var limites = q.type === 'numeric' ? ' step="any" min="' + q.min + '" max="' + q.max + '"' : '';
     return '<input class="quiz-text-answer" name="' + nombre + '" type="' + tipo + '"' + limites + ' autocomplete="off">';
   }
+  // Clave de idempotencia del intento en curso: se genera UNA sola vez al abrir la
+  // actividad y se reutiliza en cada reenvío, de modo que un reintento tras una
+  // respuesta perdida no cree un segundo intento (S13). «Intentar de nuevo» vuelve a
+  // llamar a cargar(), que genera clave nueva: eso es un intento distinto y deliberado.
+  var claveIntentoActual = null;
   function cargar(id) {
+    claveIntentoActual = claveIdempotencia();
     catalogo.hidden = true;
     player.hidden = false;
     player.innerHTML = '<div class="empty-state">Preparando actividad…</div>';
@@ -96,17 +162,61 @@
     var boton = player.querySelector('[type="submit"]');
     boton.disabled = true;
     boton.textContent = 'Calificando…';
-    api('/api/quizzes/' + quiz.id + '/responder', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ respuestas: respuestas(quiz) }) })
+    // La clave hace que un reenvío (o un reintento sin red) no cree otro intento.
+    api('/api/quizzes/' + quiz.id + '/responder', {
+      method: 'POST',
+      headers: cabecerasSesion(),
+      body: JSON.stringify({ respuestas: respuestas(quiz), clave_idempotencia: claveIntentoActual || claveIdempotencia() })
+    })
       .then(function (resultado) {
-        var estudiante = localStorage.getItem('educonect_estudiante') || 'Estudiante';
-        localStorage.setItem('educonect_quiz_ultimo_' + quiz.id, JSON.stringify({ porcentaje: resultado.porcentaje, fecha: new Date().toISOString(), estudiante: estudiante }));
-        player.querySelectorAll('[data-question]').forEach(function (n, i) { n.classList.add(resultado.detalle[i] ? 'quiz-correct' : 'quiz-wrong'); });
+        // R3-004: el envío salió, así que el aviso de sesión cerrada ya no aplica.
+        quitarAvisoSesion();
+        // R3-003: un 200 no siempre significa «guardado». El servidor contesta
+        // `persistido: false` (con su `motivo`) cuando calificó pero no registró
+        // nada: sesión del admin del dispositivo, o un cuestionario sin
+        // preguntas. Ahí no se toca el último intento local ni se presenta el
+        // resultado como evidencia guardada, porque no lo es.
+        var persistido = resultado.persistido !== false;
+        var motivo = typeof resultado.motivo === 'string' ? resultado.motivo : '';
+        if (persistido) {
+          var estudiante = (typeof AppState !== 'undefined' && AppState.usuario) || 'Estudiante';
+          try {
+            localStorage.setItem('educonect_quiz_ultimo_' + quiz.id, JSON.stringify({ porcentaje: resultado.porcentaje, fecha: new Date().toISOString(), estudiante: estudiante }));
+          } catch (e) { /* sin storage: no hay último intento que recordar */ }
+        }
+        // S18: si el docente no habilitó «mostrar respuestas correctas», el
+        // servidor manda `detalle` vacío. Entonces se muestra el puntaje y la
+        // línea de «N de M correctas», sin pintar ninguna pregunta.
+        var detalle = Array.isArray(resultado.detalle) ? resultado.detalle : [];
+        player.querySelectorAll('[data-question]').forEach(function (n, i) {
+          if (i >= detalle.length) return;
+          n.classList.add(detalle[i] ? 'quiz-correct' : 'quiz-wrong');
+        });
         var form = document.getElementById('quiz-form');
         form.querySelectorAll('input,select,button').forEach(function (n) { n.disabled = true; });
-        form.insertAdjacentHTML('beforeend', '<div class="quiz-result"><div class="quiz-score">' + resultado.porcentaje + '%</div><strong>' + resultado.correctas + ' de ' + resultado.total + ' correctas</strong><div class="quiz-actions" style="justify-content:center"><button class="quiz-primary" id="quiz-retry" type="button">Intentar de nuevo</button><button class="quiz-secondary" id="quiz-finish" type="button">Volver al catálogo</button></div></div>');
+        // El aviso va ARRIBA del puntaje: el número se ve, pero nadie puede
+        // confundirlo con un intento que quedó a su nombre.
+        var marcaSinGuardar = persistido ? '' :
+          '<p class="quiz-sin-registro-aviso" role="status"><strong>Este intento no quedó guardado.</strong> ' +
+          texto(motivo || 'El servidor lo calificó pero no lo registró a tu nombre.') + '</p>';
+        form.insertAdjacentHTML('beforeend', '<div class="quiz-result' + (persistido ? '' : ' quiz-result-sin-registro') + '">' + marcaSinGuardar + '<div class="quiz-score">' + resultado.porcentaje + '%</div><strong>' + resultado.correctas + ' de ' + resultado.total + ' correctas</strong><div class="quiz-actions" style="justify-content:center"><button class="quiz-primary" id="quiz-retry" type="button">Intentar de nuevo</button><button class="quiz-secondary" id="quiz-finish" type="button">Volver al catálogo</button></div></div>');
         document.getElementById('quiz-retry').onclick = function () { cargar(quiz.id); };
         document.getElementById('quiz-finish').onclick = mostrarCatalogo;
-      }).catch(function (e) { boton.disabled = false; boton.textContent = 'Calificar actividad'; alert(e.message); });
+      })
+      .catch(function (e) {
+        boton.disabled = false;
+        boton.textContent = 'Calificar actividad';
+        if (e && e.status === 401) {
+          avisarSesion();
+          pedirLogin('Tu sesión se cerró o no has entrado. Entra de nuevo para guardar tu intento.');
+          return;
+        }
+        if (e && e.status === 409) {
+          avisarSinIntentos(e.message);
+          return;
+        }
+        alert((e && e.message) || 'No se pudo calificar la actividad');
+      });
   }
   mostrarCatalogo();
   if (location.hash === '#cuestionarios') setTimeout(function () { setView('cuestionarios'); }, 0);

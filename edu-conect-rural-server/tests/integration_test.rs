@@ -9,7 +9,6 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use tower::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Clone)]

@@ -1,17 +1,19 @@
 const { test, expect } = require('@playwright/test');
 
 test.describe('Panel del profesor', () => {
-  test('separa el progreso mediante una identidad local de estudiante', async ({ page }) => {
+  test('pide iniciar sesion antes de usar la app', async ({ page }) => {
+    // La identidad ya no se declara escribiendo un nombre: se entra con una cuenta
+    // (S3/S14). Este test comprueba solo lo que sigue siendo cierto y barato: sin
+    // sesion, la app pide entrar y el campo de contrasena es de tipo password.
+    //
+    // GAP DECLARADO: el flujo autenticado del alumno (registrarse, entrar y que el
+    // modal se cierre) NO esta cubierto por e2e todavia. Escribirlo exige crear una
+    // cuenta en el entorno de pruebas y no se pudo ejecutar aca: no hay Playwright
+    // instalado en este checkout.
     await page.goto('/app/');
     await expect(page.locator('#student-profile-modal')).toHaveClass(/visible/);
-    await page.locator('#student-profile-name').fill('María Pérez');
-    await page.getByRole('button', { name: 'Guardar nombre' }).click();
-    await expect(page.locator('#greeting-text')).toContainText('María Pérez');
-    expect(await page.evaluate(() => localStorage.getItem('educonect_estudiante'))).toBe('María Pérez');
-
-    await page.reload();
-    await expect(page.locator('#student-profile-modal')).not.toHaveClass(/visible/);
-    await expect(page.locator('#greeting-text')).toContainText('María Pérez');
+    await expect(page.locator('#student-login-usuario')).toBeVisible();
+    await expect(page.locator('#student-login-password')).toHaveAttribute('type', 'password');
   });
 
   test('muestra login y protege los datos docentes', async ({ page, request }) => {
@@ -29,6 +31,10 @@ test.describe('Panel del profesor', () => {
     test.skip(!password, 'Defina E2E_ADMIN_PASSWORD para validar el flujo autenticado');
 
     await page.goto('/profesor/');
+    // El panel arranca en modo cuenta (docente). Este test usa la credencial del
+    // administrador del dispositivo, asi que marca la casilla explicita: el panel
+    // hace UNA sola peticion al endpoint elegido, nunca prueba los dos.
+    await page.locator('#login-modo-admin').check();
     await page.locator('#login-password').fill(password);
     await page.getByRole('button', { name: 'Entrar al panel' }).click();
 

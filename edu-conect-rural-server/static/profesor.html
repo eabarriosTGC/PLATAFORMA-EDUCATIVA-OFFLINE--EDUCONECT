@@ -317,6 +317,40 @@
     border-radius: var(--radius-sm);
     border: 1px dashed var(--gray-200);
   }
+  .ok-box {
+    padding: 12px 16px; background: var(--sage-50);
+    border: 1px solid #cdded2;
+    border-radius: var(--radius-sm);
+    color: var(--sage-700); font-size: 0.85rem;
+    margin: 12px 0;
+  }
+  .form-hint { font-size: .78rem; color: var(--gray-600); margin: 0 0 12px; }
+  .form-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+  .readonly-control { background: var(--gray-50); color: var(--gray-700); }
+  .notice-box {
+    padding: 16px 20px; background: var(--sky-50);
+    border: 1px solid #cfe4ec; border-radius: var(--radius-sm);
+    color: #2b5a6b; font-size: .85rem; line-height: 1.55;
+  }
+  /* Aviso de clave puesta por otra persona (A7.2, decisión L1: sólo se avisa;
+     el servidor no bloquea). No es un aviso pasajero: se queda a la vista
+     hasta que la contraseña se cambia de verdad. */
+  .clave-temporal-box {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; flex-wrap: wrap;
+    margin-bottom: 20px;
+    background: #fff7ed; border-color: #fed7aa; color: #9a3412;
+  }
+  .clave-temporal-box p { margin: 0; font-weight: 700; }
+  .checkbox-label {
+    display: flex; align-items: center; gap: 8px;
+    font-size: .82rem; font-weight: 700; color: var(--gray-700);
+    cursor: pointer;
+  }
+  .checkbox-label input[type="checkbox"] {
+    width: 16px; height: 16px; margin: 0;
+    accent-color: var(--terracotta); cursor: pointer;
+  }
 
   /* ---------- AUTH / TOOLBAR ---------- */
   .login-shell {
@@ -433,15 +467,22 @@
   <form class="card login-card" id="login-form" autocomplete="on">
     <div class="login-icon" aria-hidden="true">👨‍🏫</div>
     <h1 class="page-title" style="text-align:center">Acceso docente</h1>
-    <p class="page-subtitle" style="text-align:center">Ingresa con la cuenta administrativa de EduConect.</p>
+    <p class="page-subtitle" style="text-align:center" id="login-subtitulo">Entra con la cuenta de docente que creó el administrador del dispositivo.</p>
     <div class="form-group">
       <label for="login-usuario">Usuario</label>
-      <input class="form-control" id="login-usuario" name="username" value="admin" autocomplete="username" required>
+      <input class="form-control" id="login-usuario" name="username" autocomplete="username" placeholder="Tu usuario de docente" required>
     </div>
     <div class="form-group">
       <label for="login-password">Contraseña</label>
       <input class="form-control" id="login-password" name="password" type="password" autocomplete="current-password" required>
     </div>
+    <div class="form-group">
+      <label class="checkbox-label" for="login-modo-admin">
+        <input type="checkbox" id="login-modo-admin" name="modo-admin" aria-describedby="login-modo-hint">
+        Soy el administrador del dispositivo
+      </label>
+    </div>
+    <p class="form-hint" id="login-modo-hint">Marcada, la casilla entra con la cuenta administrativa del dispositivo y no con una cuenta de docente. Esa sesión no tiene perfil editable.</p>
     <div id="login-error" class="error-box" role="alert" style="display:none"></div>
     <button class="btn btn-primary" id="login-submit" type="submit" style="width:100%;justify-content:center">Entrar al panel</button>
   </form>
@@ -461,11 +502,25 @@
     </div>
   </div>
 
+  <!-- A7.2: la clave vigente la puso otra persona (reset del admin del
+       dispositivo o clave de emergencia). Nace oculta y se queda a la vista
+       hasta que el docente cambia su contraseña. -->
+  <div class="notice-box clave-temporal-box" id="aviso-clave-temporal" role="alert" style="display:none">
+    <p id="aviso-clave-temporal-texto"></p>
+    <button class="btn btn-primary btn-sm" id="aviso-clave-temporal-ir" type="button">Cambiar mi contraseña ahora</button>
+  </div>
+
   <!-- TABS -->
   <div class="tabs" role="tablist">
     <button class="tab-btn active" data-tab="dashboard" role="tab" aria-selected="true">📈 Dashboard</button>
     <button class="tab-btn" data-tab="estudiantes" role="tab" aria-selected="false">👥 Estudiantes</button>
     <button class="tab-btn" data-tab="progreso" role="tab" aria-selected="false">📋 Progreso General</button>
+    <!-- S2: resultados por cuestionario. La API ya existía; faltaba la vista. -->
+    <button class="tab-btn" data-tab="resultados" id="tab-btn-resultados" role="tab" aria-selected="false" aria-controls="tab-resultados">🧪 Resultados</button>
+    <button class="tab-btn" data-tab="perfil" role="tab" aria-selected="false">👤 Mi perfil</button>
+    <!-- S1: solo existe para la sesión del admin del dispositivo. Nace oculta;
+         el script la muestra cuando `educonect_profesor_modo` es 'admin'. -->
+    <button class="tab-btn" data-tab="cuentas-docentes" id="tab-btn-cuentas-docentes" role="tab" aria-selected="false" aria-controls="tab-cuentas-docentes" style="display:none">🧑‍🏫 Cuentas de docentes</button>
   </div>
 
   <!-- ===== TAB: DASHBOARD ===== -->
@@ -484,6 +539,33 @@
 
   <!-- ===== TAB: ESTUDIANTES ===== -->
   <div class="tab-content" id="tab-estudiantes" role="tabpanel">
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-title">🆔 Cuentas de estudiantes</div>
+      <p class="form-hint">Busca por usuario o nombre para ayudar a un estudiante que olvidó su contraseña. La clave de emergencia solo se guarda: no abre sesión como el estudiante.</p>
+      <div class="filter-bar">
+        <label for="buscar-cuenta">Buscar estudiante</label>
+        <input class="form-control filter-input" id="buscar-cuenta" type="search" placeholder="Usuario o nombre…" aria-label="Buscar estudiante por usuario o nombre" autocomplete="off">
+        <span class="results-meta" id="cuentas-meta"></span>
+      </div>
+      <div id="cuentas-error" class="error-box" role="alert" style="display:none"></div>
+      <div id="cuentas-aviso" class="ok-box" role="status" aria-live="polite" style="display:none"></div>
+      <div class="table-wrap" id="cuentas-table"></div>
+    </div>
+
+    <div class="card" id="emergencia-panel" style="display:none;margin-bottom:16px" aria-labelledby="emergencia-titulo">
+      <div class="card-title" id="emergencia-titulo">🔑 Clave de emergencia</div>
+      <p class="form-hint" id="emergencia-detalle"></p>
+      <div class="form-group">
+        <label for="emergencia-nueva">Nueva contraseña del estudiante</label>
+        <input class="form-control" id="emergencia-nueva" type="password" maxlength="72" autocomplete="new-password">
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-primary btn-sm" id="emergencia-guardar" type="button">Establecer clave</button>
+        <button class="btn btn-secondary btn-sm" id="emergencia-cancelar" type="button">Cancelar</button>
+      </div>
+      <div id="emergencia-error" class="error-box" role="alert" style="display:none"></div>
+    </div>
+
     <div id="estudiantes-loading" class="loading">Cargando lista de estudiantes…</div>
     <div id="estudiantes-error" class="error-box" style="display:none"></div>
     <div id="estudiantes-content" style="display:none">
@@ -539,6 +621,135 @@
     </div>
   </div>
 
+  <!-- ===== TAB: RESULTADOS POR CUESTIONARIO (S2) ===== -->
+  <div class="tab-content" id="tab-resultados" role="tabpanel" aria-labelledby="tab-btn-resultados">
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-title">🧪 Resultados por cuestionario</div>
+      <p class="form-hint">Elegí un cuestionario para ver quién lo respondió, cuántos intentos hizo y su mejor puntaje.</p>
+      <div class="filter-bar">
+        <label for="resultados-quiz">Cuestionario:</label>
+        <select id="resultados-quiz"></select>
+        <span class="results-meta" id="resultados-meta"></span>
+      </div>
+    </div>
+
+    <div id="resultados-loading" class="loading" style="display:none">Cargando resultados…</div>
+    <div id="resultados-error" class="error-box" role="alert" style="display:none"></div>
+    <div id="resultados-content" class="card">
+      <div class="table-wrap" id="resultados-table"></div>
+    </div>
+  </div>
+
+  <!-- ===== TAB: MI PERFIL ===== -->
+  <div class="tab-content" id="tab-perfil" role="tabpanel">
+    <div id="perfil-error" class="error-box" role="alert" style="display:none"></div>
+
+    <!-- La sesión del admin del dispositivo no tiene fila en `usuarios`: en este
+         caso no se llama a /api/usuarios/me* y el formulario no se muestra. -->
+    <div class="notice-box" id="perfil-sesion-dispositivo" role="status" style="display:none">
+      <strong>Sin perfil editable.</strong> Esta sesión es del administrador del dispositivo y no tiene perfil editable; el perfil es para cuentas de docente. Cierra la sesión y entra con tu usuario de docente para editar tus datos o cambiar tu contraseña.
+    </div>
+
+    <div id="perfil-cuenta">
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-title">👤 Mis datos</div>
+      <p class="form-hint">Tu usuario te identifica y no se puede cambiar. El nombre es el que ven los estudiantes.</p>
+      <div class="form-group">
+        <label for="perfil-usuario">Usuario</label>
+        <input class="form-control readonly-control" id="perfil-usuario" type="text" readonly aria-readonly="true">
+      </div>
+      <div class="form-group">
+        <label for="perfil-nombre">Nombre visible</label>
+        <input class="form-control" id="perfil-nombre" type="text" maxlength="40" autocomplete="name">
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-primary" id="perfil-guardar" type="button">Guardar perfil</button>
+      </div>
+      <div id="perfil-aviso" class="ok-box" role="status" aria-live="polite" style="display:none"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">🔒 Cambiar mi contraseña</div>
+      <p class="form-hint">Necesitas tu contraseña actual. Sin ella, una sesión abierta en una tablet compartida no basta para quedarse con la cuenta.</p>
+      <div class="form-group">
+        <label for="perfil-clave-actual">Contraseña actual</label>
+        <input class="form-control" id="perfil-clave-actual" type="password" maxlength="72" autocomplete="current-password">
+      </div>
+      <div class="form-group">
+        <label for="perfil-clave-nueva">Contraseña nueva</label>
+        <input class="form-control" id="perfil-clave-nueva" type="password" maxlength="72" autocomplete="new-password">
+      </div>
+      <div class="form-group">
+        <label for="perfil-clave-repetir">Repite la contraseña nueva</label>
+        <input class="form-control" id="perfil-clave-repetir" type="password" maxlength="72" autocomplete="new-password">
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-primary" id="perfil-clave-guardar" type="button">Cambiar contraseña</button>
+      </div>
+      <div id="perfil-clave-error" class="error-box" role="alert" style="display:none"></div>
+      <div id="perfil-clave-aviso" class="ok-box" role="status" aria-live="polite" style="display:none"></div>
+    </div>
+    </div><!-- /#perfil-cuenta -->
+  </div>
+
+  <!-- ===== TAB: CUENTAS DE DOCENTES (solo admin del dispositivo) ===== -->
+  <div class="tab-content" id="tab-cuentas-docentes" role="tabpanel" aria-labelledby="tab-btn-cuentas-docentes">
+    <div class="notice-box" id="cuentas-docentes-sesion">
+      <strong>Pestaña del administrador del dispositivo.</strong> Aquí se crean las cuentas de docente y se reasigna la contraseña que un docente olvidó. Un docente no ve esta pestaña.
+    </div>
+
+    <div class="card" style="margin-top:16px;margin-bottom:16px">
+      <div class="card-title">🧑‍🏫 Crear cuenta de docente</div>
+      <p class="form-hint">El rol de la cuenta es siempre docente. El usuario no se puede cambiar después: es la identidad de la persona.</p>
+      <form id="docente-form" autocomplete="off">
+        <div class="form-group">
+          <label for="docente-usuario">Usuario del docente</label>
+          <input class="form-control" id="docente-usuario" type="text" maxlength="40" autocomplete="off" aria-describedby="docente-usuario-hint" required>
+          <p class="form-hint" id="docente-usuario-hint" style="margin-top:6px">Entre 3 y 40 caracteres: letras, números, punto, guion y guion bajo. Debe empezar por una letra.</p>
+        </div>
+        <div class="form-group">
+          <label for="docente-nombre">Nombre visible del docente</label>
+          <input class="form-control" id="docente-nombre" type="text" maxlength="80" autocomplete="name" required>
+        </div>
+        <div class="form-group">
+          <label for="docente-password">Contraseña inicial</label>
+          <input class="form-control" id="docente-password" type="password" maxlength="72" autocomplete="new-password" aria-describedby="docente-password-hint" required>
+          <p class="form-hint" id="docente-password-hint" style="margin-top:6px">Al menos 4 caracteres. Dile la clave al docente en persona: no se vuelve a mostrar.</p>
+        </div>
+        <div class="form-actions">
+          <button class="btn btn-primary" id="docente-crear" type="submit">Crear cuenta</button>
+        </div>
+      </form>
+      <div id="docente-error" class="error-box" role="alert" style="display:none"></div>
+      <div id="docente-aviso" class="ok-box" role="status" aria-live="polite" style="display:none"></div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-title">📋 Docentes del dispositivo</div>
+      <p class="form-hint">Lista de cuentas de docente. Una contraseña reasignada queda marcada como clave de emergencia: el docente tendrá que cambiarla al entrar.</p>
+      <p class="results-meta" id="docentes-meta"></p>
+      <div id="docentes-cargando" class="loading">Cargando docentes…</div>
+      <div id="docentes-error" class="error-box" role="alert" style="display:none"></div>
+      <div id="docentes-aviso" class="ok-box" role="status" aria-live="polite" style="display:none"></div>
+      <div class="table-wrap" id="docentes-table"></div>
+    </div>
+
+    <div class="card" id="docente-clave-panel" style="display:none" aria-labelledby="docente-clave-titulo">
+      <div class="card-title" id="docente-clave-titulo">🔑 Reasignar contraseña</div>
+      <p class="form-hint" id="docente-clave-detalle"></p>
+      <div class="form-group">
+        <label for="docente-clave-nueva">Nueva contraseña del docente</label>
+        <input class="form-control" id="docente-clave-nueva" type="password" maxlength="72" autocomplete="new-password" aria-describedby="docente-clave-hint">
+        <p class="form-hint" id="docente-clave-hint" style="margin-top:6px">Al menos 4 caracteres. La clave vieja deja de servir y el docente deberá cambiarla al entrar.</p>
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-primary btn-sm" id="docente-clave-guardar" type="button">Guardar contraseña</button>
+        <button class="btn btn-secondary btn-sm" id="docente-clave-cancelar" type="button">Cancelar</button>
+      </div>
+      <div id="docente-clave-error" class="error-box" role="alert" style="display:none"></div>
+    </div>
+  </div>
+
 </div>
 
 <!-- FOOTER -->
@@ -562,10 +773,109 @@
   let authToken = sessionStorage.getItem('educonect_profesor_token') || '';
 
   /* ---------- AUTH ---------- */
+  var NOMBRE_DOCENTE_KEY = 'educonect_profesor_nombre';
+  // Cómo se obtuvo la sesión abierta y qué rol devolvió el login. No son
+  // credenciales: el token sigue siendo la única prueba de sesión, y los dos
+  // valores se borran junto con ella.
+  var MODO_KEY = 'educonect_profesor_modo';  // 'cuenta' (/api/login) | 'admin' (/admin/login)
+  var ROL_KEY = 'educonect_profesor_rol';    // 'docente' | 'admin' | 'estudiante' (rechazado)
+  // A7.2: el login trae `debe_cambiar_password` cuando la clave vigente la puso
+  // otra persona (reset del admin del dispositivo o clave de emergencia). Se
+  // recuerda sólo el sí/no —nunca la clave— para que el aviso siga a la vista
+  // tras recargar la página, hasta que la contraseña se cambie de verdad.
+  var CLAVE_TEMPORAL_KEY = 'educonect_profesor_clave_temporal';  // '1' mientras esté pendiente
+  var MSG_SIN_PERFIL = 'Esta sesión es del administrador del dispositivo y no tiene perfil editable; el perfil es para cuentas de docente.';
+  var MSG_SESION_VENCIDA = 'Tu sesión venció. Ingresa nuevamente.';
+
+  function limpiarClavesEnPantalla() {
+    // Tablet compartida: ninguna contraseña escrita se queda en el DOM. Toda
+    // clave nueva de la pantalla tiene que entrar en esta lista.
+    ['login-password', 'perfil-clave-actual', 'perfil-clave-nueva', 'perfil-clave-repetir', 'emergencia-nueva',
+      'docente-password', 'docente-clave-nueva'].forEach(function(id) {
+      var campo = document.getElementById(id);
+      if (campo) campo.value = '';
+    });
+  }
+
+  /* La vía de entrada la elige el humano y se hace UNA sola petición: probar
+     `/api/login` y luego `/admin/login` gastaría cupo de los dos limitadores
+     de intentos (S16) y dejaría un mensaje ambiguo sobre qué falló. */
+  var ENDPOINT_POR_MODO = { cuenta: '/api/login', admin: '/admin/login' };
+
+  function modoDelFormulario() {
+    var casilla = document.getElementById('login-modo-admin');
+    return (casilla && casilla.checked) ? 'admin' : 'cuenta';
+  }
+
+  /* Una sesión abierta antes de este cambio no guardó su modo: entonces la
+     única vía era la del admin del dispositivo. */
+  function modoDeLaSesion() {
+    var modo = sessionStorage.getItem(MODO_KEY);
+    if (modo === 'cuenta' || modo === 'admin') return modo;
+    return sessionStorage.getItem('educonect_profesor_token') ? 'admin' : '';
+  }
+
+  /* Sólo una cuenta con fila en `usuarios` tiene perfil (S9). */
+  function sesionSinPerfil() {
+    return modoDeLaSesion() !== 'cuenta';
+  }
+
+  var usuarioAutollenado = false;
+
+  function aplicarModoFormulario() {
+    var admin = modoDelFormulario() === 'admin';
+    var subtitulo = document.getElementById('login-subtitulo');
+    var campoUsuario = document.getElementById('login-usuario');
+    if (subtitulo) {
+      subtitulo.textContent = admin
+        ? 'Entra con la cuenta administrativa del dispositivo.'
+        : 'Entra con la cuenta de docente que creó el administrador del dispositivo.';
+    }
+    if (!campoUsuario) return;
+    campoUsuario.placeholder = admin ? 'admin' : 'Tu usuario de docente';
+    if (admin) {
+      if (!campoUsuario.value.trim()) {
+        campoUsuario.value = 'admin';
+        usuarioAutollenado = true;
+      }
+    } else if (usuarioAutollenado) {
+      campoUsuario.value = '';
+      usuarioAutollenado = false;
+    }
+  }
+
+  /* 401 y 429 no son lo mismo: el 429 trae su propio motivo del servidor y no
+     es una credencial equivocada (S16). */
+  function errorDelServidor(texto) {
+    try {
+      var cuerpo = JSON.parse(texto);
+      if (cuerpo && cuerpo.error) return String(cuerpo.error);
+    } catch (e) { /* el servidor mandó texto plano */ }
+    return '';
+  }
+
+  function mensajeDeLogin(status, texto) {
+    var delServidor = errorDelServidor(texto);
+    if (status === 401) return 'Credenciales inválidas: revisa tu usuario y contraseña.';
+    if (status === 429) return delServidor || 'Demasiados intentos. Espera 1 minuto y vuelve a intentar.';
+    return delServidor || 'No fue posible iniciar sesión (HTTP ' + status + ').';
+  }
+
   function mostrarLogin(mensaje) {
     authToken = '';
     sessionStorage.removeItem('educonect_profesor_token');
     sessionStorage.removeItem('educonect_profesor_usuario');
+    sessionStorage.removeItem(NOMBRE_DOCENTE_KEY);
+    sessionStorage.removeItem(MODO_KEY);
+    sessionStorage.removeItem(ROL_KEY);
+    // Cerrar sesión apaga el aviso de clave temporal: es de esta sesión.
+    sessionStorage.removeItem(CLAVE_TEMPORAL_KEY);
+    mostrarAvisoClaveTemporal(false);
+    limpiarClavesEnPantalla();
+    // El formulario vuelve a su caso normal: cuenta de docente.
+    var casilla = document.getElementById('login-modo-admin');
+    if (casilla) casilla.checked = false;
+    aplicarModoFormulario();
     document.getElementById('app').style.display = 'none';
     document.getElementById('login-view').style.display = 'grid';
     var error = document.getElementById('login-error');
@@ -576,34 +886,61 @@
     document.getElementById('login-view').style.display = 'none';
     document.getElementById('app').style.display = 'block';
     document.getElementById('session-user').textContent = usuario || 'Docente';
+    aplicarCuentasDocentesSegunSesion();
     cargarDashboard();
     cargarEstudiantes();
+    cargarCuentas();
+    iniciarPerfilDocente();
+    // A7.2: si la clave vigente la puso otra persona, el aviso y el formulario
+    // de cambio quedan a un paso; la marca se leyó en el login o, al recargar,
+    // de la sesión.
+    aplicarAvisoClaveTemporal();
   }
 
   document.getElementById('login-form').addEventListener('submit', function(e) {
     e.preventDefault();
     var boton = document.getElementById('login-submit');
     var error = document.getElementById('login-error');
+    var campoUsuario = document.getElementById('login-usuario');
+    var campoClave = document.getElementById('login-password');
+    var modo = modoDelFormulario();
     boton.disabled = true;
     boton.textContent = 'Verificando…';
     error.style.display = 'none';
-    fetch('/admin/login', {
+    fetch(ENDPOINT_POR_MODO[modo], {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        usuario: document.getElementById('login-usuario').value.trim(),
-        password: document.getElementById('login-password').value
-      })
+      body: JSON.stringify({ usuario: campoUsuario.value.trim(), password: campoClave.value })
     }).then(function(r) {
-      if (!r.ok) throw new Error(r.status === 401 ? 'Usuario o contraseña incorrectos.' : 'No fue posible iniciar sesión.');
-      return r.json();
+      return r.text().then(function(texto) {
+        if (!r.ok) throw new Error(mensajeDeLogin(r.status, texto));
+        try {
+          return JSON.parse(texto);
+        } catch (err) {
+          throw new Error('No fue posible iniciar sesión.');
+        }
+      });
     }).then(function(data) {
+      var rol = String((data && data.rol) || '');
+      // S3/S9: la clave puede ser correcta y la cuenta ser de estudiante. No
+      // entra al panel y no se guarda token: se cierra la sesión antes de abrirla.
+      if (rol === 'estudiante') {
+        mostrarLogin('Esa cuenta es de estudiante. El panel del profesor es para cuentas de docente: entra al dashboard con tu usuario.');
+        return;
+      }
       authToken = data.token;
       sessionStorage.setItem('educonect_profesor_token', data.token);
       sessionStorage.setItem('educonect_profesor_usuario', data.usuario);
-      document.getElementById('login-password').value = '';
+      sessionStorage.setItem(MODO_KEY, modo);
+      sessionStorage.setItem(ROL_KEY, rol);
+      // Sólo la vía `cuenta` trae la marca; se guarda antes de abrir el panel.
+      marcarClaveTemporal(requiereCambioDeClave(modo, data));
+      campoClave.value = '';
       iniciarPanel(data.usuario);
     }).catch(function(err) {
+      // Tablet compartida: ninguna clave escrita sobrevive a un intento fallido.
+      limpiarClavesEnPantalla();
+      campoClave.focus();
       error.textContent = err.message;
       error.style.display = 'block';
     }).finally(function() {
@@ -616,36 +953,74 @@
     mostrarLogin('La sesión se cerró correctamente.');
   });
 
+  (function() {
+    var casilla = document.getElementById('login-modo-admin');
+    if (casilla) casilla.addEventListener('change', aplicarModoFormulario);
+    var campoUsuario = document.getElementById('login-usuario');
+    if (campoUsuario) {
+      // Si el humano escribe en el campo, el valor deja de ser el autollenado.
+      campoUsuario.addEventListener('input', function() { usuarioAutollenado = false; });
+    }
+    aplicarModoFormulario();
+  })();
+
   /* ---------- TABS ---------- */
   const tabBtns = document.querySelectorAll('.tab-btn');
   const tabContents = {
     dashboard: document.getElementById('tab-dashboard'),
     estudiantes: document.getElementById('tab-estudiantes'),
     progreso: document.getElementById('tab-progreso'),
+    resultados: document.getElementById('tab-resultados'),
+    perfil: document.getElementById('tab-perfil'),
+    'cuentas-docentes': document.getElementById('tab-cuentas-docentes'),
   };
+
+  /* Una sola salida para «mostrar la pestaña X»: el clic del humano y el aviso
+     de clave temporal (A7.2) abren la pestaña por el mismo camino, sin una
+     segunda copia de la lógica de `active` y `aria-selected`. */
+  function activarTab(tab) {
+    var contenido = tabContents[tab];
+    if (!contenido) return false;
+    var elegido = null;
+    tabBtns.forEach(function(b) {
+      if (b.dataset.tab === tab) elegido = b;
+      b.classList.remove('active');
+      b.setAttribute('aria-selected', 'false');
+    });
+    if (!elegido) return false;
+    elegido.classList.add('active');
+    elegido.setAttribute('aria-selected', 'true');
+    // Show content
+    Object.keys(tabContents).forEach(function(key) {
+      var panel = tabContents[key];
+      if (panel) panel.classList.remove('active');
+    });
+    contenido.classList.add('active');
+    // Lazy load data
+    if (tab === 'dashboard' && !document.getElementById('stats-grid').childElementCount) {
+      cargarDashboard();
+    }
+    if (tab === 'progreso' && !document.getElementById('progreso-table').childElementCount) {
+      cargarProgresoGeneral();
+    }
+    if (tab === 'resultados' && !document.getElementById('resultados-quiz').childElementCount) {
+      cargarResultados();
+    }
+    if (tab === 'estudiantes' && !document.getElementById('cuentas-table').childElementCount) {
+      cargarCuentas();
+    }
+    if (tab === 'perfil') {
+      iniciarPerfilDocente();
+    }
+    if (tab === 'cuentas-docentes' && !document.getElementById('docentes-table').childElementCount) {
+      cargarDocentes();
+    }
+    return true;
+  }
 
   tabBtns.forEach(function(btn) {
     btn.addEventListener('click', function() {
-      const tab = btn.dataset.tab;
-      // Update tabs
-      tabBtns.forEach(function(b) {
-        b.classList.remove('active');
-        b.setAttribute('aria-selected', 'false');
-      });
-      btn.classList.add('active');
-      btn.setAttribute('aria-selected', 'true');
-      // Show content
-      Object.keys(tabContents).forEach(function(key) {
-        tabContents[key].classList.remove('active');
-      });
-      tabContents[tab].classList.add('active');
-      // Lazy load data
-      if (tab === 'dashboard' && !document.getElementById('stats-grid').childElementCount) {
-        cargarDashboard();
-      }
-      if (tab === 'progreso' && !document.getElementById('progreso-table').childElementCount) {
-        cargarProgresoGeneral();
-      }
+      activarTab(btn.dataset.tab);
     });
   });
 
@@ -710,6 +1085,13 @@
     var div = document.createElement('div');
     div.appendChild(document.createTextNode(String(str)));
     return div.innerHTML;
+  }
+
+  /** Igual que `escapeHTML`, pero también escapa comillas: para ir dentro de un atributo. */
+  function escapeAttr(valor) {
+    return String(valor == null ? '' : valor).replace(/[&<>"']/g, function(c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
   }
 
   function formatearFecha(fecha) {
@@ -992,6 +1374,795 @@
       URL.revokeObjectURL(url);
     }).catch(function(e) { if (e.message !== 'Sesión vencida') alert(e.message); });
   });
+
+  /* ---------- RESULTADOS POR CUESTIONARIO (S2) ----------
+     La API ya existe (`GET /api/profesor/quizzes` y
+     `/api/profesor/quizzes/{id}/participantes`); esto es la vista que faltaba.
+     Un cuestionario por vez y la tabla en la pestaña, como el resto del panel:
+     sin modal nuevo ni otra forma de navegar. */
+  var resultadosQuizzes = [];
+
+  function cargarResultados() {
+    mostrarLoading('resultados');
+    peticionPanel('/api/profesor/quizzes').then(function(lista) {
+      resultadosQuizzes = Array.isArray(lista) ? lista : [];
+      var select = document.getElementById('resultados-quiz');
+      select.innerHTML = '';
+      if (resultadosQuizzes.length === 0) {
+        document.getElementById('resultados-meta').textContent = '';
+        document.getElementById('resultados-table').innerHTML =
+          '<div class="empty-box">Todavía no hay cuestionarios. Crea uno en <a href="/profesor/quizzes/">Cuestionarios</a> y vuelve acá para ver quién respondió.</div>';
+        mostrarContenido('resultados');
+        return;
+      }
+      resultadosQuizzes.forEach(function(q) {
+        var opt = document.createElement('option');
+        opt.value = String(q.id);
+        opt.textContent = q.titulo + (q.publicado ? '' : ' (borrador)');
+        select.appendChild(opt);
+      });
+      select.value = String(resultadosQuizzes[0].id);
+      mostrarContenido('resultados');
+      cargarParticipantes();
+    }).catch(function(e) {
+      if (e && e.status === 401) return;
+      mostrarError('resultados', (e && e.message) || 'no se pudieron cargar los cuestionarios');
+    });
+  }
+
+  /* T4/S5: cambiar de cuestionario con una petición en vuelo no puede dejar la
+     tabla con los datos del anterior. Cada petición se numera y sólo la última
+     tiene derecho a escribir en el DOM: la respuesta (o el error) de una petición
+     que ya fue reemplazada se descarta en silencio. */
+  var peticionParticipantes = 0;
+
+  function cargarParticipantes() {
+    var select = document.getElementById('resultados-quiz');
+    var id = select.value;
+    if (!id) return;
+    var token = ++peticionParticipantes;
+    mostrarLoading('resultados');
+    peticionPanel('/api/profesor/quizzes/' + encodeURIComponent(id) + '/participantes').then(function(datos) {
+      if (token !== peticionParticipantes) return;
+      renderParticipantes(datos || {});
+      mostrarContenido('resultados');
+    }).catch(function(e) {
+      if (token !== peticionParticipantes) return;
+      if (e && e.status === 401) return;
+      mostrarError('resultados', (e && e.message) || 'no se pudieron cargar los resultados');
+    });
+  }
+
+  function renderParticipantes(datos) {
+    var lista = Array.isArray(datos.participantes) ? datos.participantes : [];
+    var meta = document.getElementById('resultados-meta');
+    var contenedor = document.getElementById('resultados-table');
+    meta.textContent = lista.length + ' participante' + (lista.length === 1 ? '' : 's');
+    if (lista.length === 0) {
+      contenedor.innerHTML = '<div class="empty-box">Nadie respondió este cuestionario todavía.</div>';
+      return;
+    }
+    var html = '<table><thead><tr>' +
+      '<th>Estudiante</th><th>Grado</th><th>Intentos</th><th>Mejor puntaje</th><th>Último envío</th>' +
+    '</tr></thead><tbody>';
+    lista.forEach(function(p) {
+      var pct = Number(p.mejor_porcentaje || 0);
+      html += '<tr>' +
+        '<td><strong>' + escapeHTML(p.nombre) + '</strong><br><span class="form-hint">' + escapeHTML(p.usuario) + '</span></td>' +
+        '<td>' + escapeHTML(p.grado) + '</td>' +
+        '<td>' + escapeHTML(p.intentos) + '</td>' +
+        '<td><strong>' + pct + '%</strong>' + renderProgressBar(pct) + '</td>' +
+        '<td>' + formatearFecha(p.ultimo_enviado_en) + '</td>' +
+      '</tr>';
+    });
+    html += '</tbody></table>';
+    contenedor.innerHTML = html;
+  }
+
+  document.getElementById('resultados-quiz').addEventListener('change', cargarParticipantes);
+
+  /* ---------- PETICIONES CON SESIÓN (T7/T9) ----------
+     Igual que `fetchJSON`, pero tolera un 204 sin cuerpo: las rutas de
+     credencial responden 204 al guardar y no devuelven nada. */
+  function mensajeDeError(texto, status) {
+    if (!texto) return 'Error HTTP ' + status;
+    try {
+      var cuerpo = JSON.parse(texto);
+      if (cuerpo && cuerpo.error) return cuerpo.error;
+    } catch (e) { /* el servidor mandó texto plano */ }
+    return texto;
+  }
+
+  function peticionPanel(url, method, cuerpo) {
+    var controller = new AbortController();
+    var timer = setTimeout(function() { controller.abort(); }, 8000);
+    return fetch(url, {
+      method: method || 'GET',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + authToken },
+      body: cuerpo === undefined ? undefined : JSON.stringify(cuerpo),
+      signal: controller.signal
+    }).then(function(r) {
+      clearTimeout(timer);
+      if (r.status === 401) {
+        mostrarLogin(MSG_SESION_VENCIDA);
+        var vencida = new Error('Sesión vencida');
+        vencida.status = 401;
+        throw vencida;
+      }
+      if (!r.ok) {
+        return r.text().then(function(t) {
+          // El estado y el cuerpo crudo viajan en el error: quien llama puede
+          // explicar el 403 o el 429 en vez de mostrar un «error» genérico.
+          var fallo = new Error(mensajeDeError(t, r.status));
+          fallo.status = r.status;
+          fallo.cuerpo = t;
+          throw fallo;
+        });
+      }
+      return r.text().then(function(t) {
+        if (!t) return null;
+        try { return JSON.parse(t); } catch (e) { return null; }
+      });
+    }).catch(function(e) {
+      clearTimeout(timer);
+      if (e && e.name === 'AbortError') {
+        throw new Error('El servidor tardó demasiado. Reintenta en un momento.');
+      }
+      throw e;
+    });
+  }
+
+  /* ---------- CUENTAS DE ESTUDIANTES (T8/T9, S11/S12) ----------
+     Lista de todos los estudiantes con búsqueda en el servidor (`q`), no en el
+     navegador, y el botón de clave de emergencia. Esa clave solo se guarda: la
+     sesión del docente no cambia y no se abre la del alumno (S11). */
+  let cuentasTimer = null;
+  let emergenciaActual = null;
+
+  function mostrarAvisoCuentas(mensaje) {
+    var caja = document.getElementById('cuentas-aviso');
+    if (!caja) return;
+    caja.textContent = mensaje || '';
+    caja.style.display = mensaje ? 'block' : 'none';
+  }
+
+  function mostrarErrorCuentas(mensaje) {
+    var caja = document.getElementById('cuentas-error');
+    if (!caja) return;
+    caja.textContent = mensaje ? 'Error: ' + mensaje : '';
+    caja.style.display = mensaje ? 'block' : 'none';
+  }
+
+  function cargarCuentas() {
+    var input = document.getElementById('buscar-cuenta');
+    var q = input ? input.value.trim() : '';
+    var tabla = document.getElementById('cuentas-table');
+    mostrarErrorCuentas('');
+    if (tabla && !tabla.childElementCount) {
+      tabla.innerHTML = '<div class="loading">Buscando estudiantes…</div>';
+    }
+    peticionPanel('/api/profesor/usuarios' + (q ? '?q=' + encodeURIComponent(q) : '')).then(function(datos) {
+      renderCuentas(datos);
+    }).catch(function(e) {
+      if (e.message === 'Sesión vencida') return;
+      mostrarErrorCuentas(e.message);
+      if (tabla) tabla.innerHTML = '<div class="empty-box">No se pudo cargar la lista de estudiantes.</div>';
+    });
+  }
+
+  function renderCuentas(datos) {
+    var cont = document.getElementById('cuentas-table');
+    if (!cont) return;
+    var lista = (datos && datos.estudiantes) || [];
+    var total = (datos && typeof datos.total === 'number') ? datos.total : lista.length;
+    document.getElementById('cuentas-meta').textContent = total + ' estudiante' + (total === 1 ? '' : 's');
+    if (!lista.length) {
+      cont.innerHTML = '<div class="empty-box">No hay estudiantes que coincidan con la búsqueda.</div>';
+      return;
+    }
+    var html = '<table><thead><tr>' +
+      '<th>Usuario</th><th>Nombre</th><th>Grado</th><th>Estado</th><th>Clave</th><th>Acción</th>' +
+      '</tr></thead><tbody>';
+    lista.forEach(function(e) {
+      // S3: usuario + nombre, o dos «Juan Pérez» son indistinguibles.
+      var usuario = e.usuario || '';
+      var nombre = e.nombre || usuario;
+      var grado = e.grado || '—';
+      var estado = e.estado || '—';
+      var estadoBadge = estado === 'activo'
+        ? '<span class="badge badge-sage">Activo</span>'
+        : '<span class="badge badge-gray">' + escapeHTML(estado) + '</span>';
+      var clave = e.credencial_emergencia
+        ? '<span class="badge badge-gold">Emergencia</span>'
+        : '<span class="badge badge-gray">Propia</span>';
+      html += '<tr>' +
+        '<td><strong>' + escapeHTML(usuario) + '</strong></td>' +
+        '<td>' + escapeHTML(nombre) + '</td>' +
+        '<td>' + escapeHTML(grado) + '</td>' +
+        '<td>' + estadoBadge + '</td>' +
+        '<td>' + clave + '</td>' +
+        '<td><button class="btn btn-secondary btn-sm" type="button"' +
+          ' data-emergencia-id="' + escapeAttr(e.id) + '"' +
+          ' data-emergencia-usuario="' + escapeAttr(usuario) + '"' +
+          ' data-emergencia-nombre="' + escapeAttr(nombre) + '"' +
+          ' aria-label="Establecer clave de emergencia para ' + escapeAttr(nombre + ' (' + usuario + ')') + '">' +
+          'Clave de emergencia</button></td>' +
+        '</tr>';
+    });
+    html += '</tbody></table>';
+    cont.innerHTML = html;
+    cont.querySelectorAll('[data-emergencia-id]').forEach(function(boton) {
+      boton.addEventListener('click', function() {
+        abrirEmergencia(boton.dataset.emergenciaId, boton.dataset.emergenciaUsuario, boton.dataset.emergenciaNombre);
+      });
+    });
+  }
+
+  function errorEmergencia(mensaje) {
+    var caja = document.getElementById('emergencia-error');
+    if (!caja) return;
+    caja.textContent = mensaje ? 'Error: ' + mensaje : '';
+    caja.style.display = mensaje ? 'block' : 'none';
+  }
+
+  function abrirEmergencia(id, usuario, nombre) {
+    emergenciaActual = { id: id, usuario: usuario, nombre: nombre };
+    errorEmergencia('');
+    mostrarAvisoCuentas('');
+    document.getElementById('emergencia-panel').style.display = 'block';
+    document.getElementById('emergencia-detalle').textContent =
+      'Estudiante: ' + nombre + ' (' + usuario + '). Escribe la clave nueva; el estudiante tendrá que cambiarla cuando entre.';
+    var campo = document.getElementById('emergencia-nueva');
+    if (campo) { campo.value = ''; campo.focus(); }
+    document.getElementById('emergencia-panel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function cerrarEmergencia() {
+    emergenciaActual = null;
+    limpiarClavesEnPantalla();
+    errorEmergencia('');
+    document.getElementById('emergencia-panel').style.display = 'none';
+  }
+
+  function guardarEmergencia() {
+    if (!emergenciaActual) return;
+    var campo = document.getElementById('emergencia-nueva');
+    var boton = document.getElementById('emergencia-guardar');
+    var nueva = String(campo.value || '');
+    errorEmergencia('');
+    if (!nueva) { errorEmergencia('Escribe la clave nueva del estudiante.'); campo.focus(); return; }
+    if (nueva.length < 4) { errorEmergencia('La clave debe tener al menos 4 caracteres.'); campo.focus(); return; }
+    var estudiante = emergenciaActual;
+    boton.disabled = true;
+    boton.textContent = 'Guardando…';
+    peticionPanel('/api/profesor/usuarios/' + encodeURIComponent(estudiante.id) + '/credencial-emergencia', 'POST', { nueva: nueva })
+      .then(function() {
+        cerrarEmergencia();
+        mostrarAvisoCuentas('Clave de emergencia establecida para ' + estudiante.nombre + ' (' + estudiante.usuario + '). ' +
+          'El estudiante debe cambiarla cuando entre: esta acción no abrió su sesión.');
+        cargarCuentas();
+      })
+      .catch(function(e) {
+        if (e.message === 'Sesión vencida') return;
+        errorEmergencia(e.message);
+      })
+      .finally(function() {
+        boton.disabled = false;
+        boton.textContent = 'Establecer clave';
+      });
+  }
+
+  (function() {
+    var input = document.getElementById('buscar-cuenta');
+    if (input) {
+      // Sin una petición por tecla: 300 ms de espera tras la última pulsación.
+      input.addEventListener('input', function() {
+        clearTimeout(cuentasTimer);
+        cuentasTimer = setTimeout(cargarCuentas, 300);
+      });
+    }
+    var guardar = document.getElementById('emergencia-guardar');
+    if (guardar) guardar.addEventListener('click', guardarEmergencia);
+    var cancelar = document.getElementById('emergencia-cancelar');
+    if (cancelar) cancelar.addEventListener('click', cerrarEmergencia);
+    var campoEmergencia = document.getElementById('emergencia-nueva');
+    if (campoEmergencia) {
+      campoEmergencia.addEventListener('keydown', function(e) {
+        if (e.key === 'Enter') { e.preventDefault(); guardarEmergencia(); }
+        if (e.key === 'Escape') { e.preventDefault(); cerrarEmergencia(); }
+      });
+    }
+  })();
+
+  /* ---------- MI PERFIL DEL DOCENTE (T7, S9/S10) ----------
+     Mismas rutas que el alumno (`/api/usuarios/me*`), con el token del panel.
+     `usuario` se muestra de solo lectura: cambiarlo es cambiar de persona.
+
+     La sesión del admin del dispositivo NO tiene fila en `usuarios`, así que
+     `/api/usuarios/me*` le respondería 400. En ese caso la pestaña explica el
+     motivo y no se hace ninguna de esas peticiones. */
+  function mostrarAvisoPerfil(id, mensaje) {
+    var caja = document.getElementById(id);
+    if (!caja) return;
+    caja.textContent = mensaje || '';
+    caja.style.display = mensaje ? 'block' : 'none';
+  }
+
+  function mostrarErrorPerfil(mensaje) {
+    var caja = document.getElementById('perfil-error');
+    if (!caja) return;
+    caja.textContent = mensaje ? 'Error: ' + mensaje : '';
+    caja.style.display = mensaje ? 'block' : 'none';
+  }
+
+  function aplicarPerfilSegunSesion() {
+    var sinPerfil = sesionSinPerfil();
+    var aviso = document.getElementById('perfil-sesion-dispositivo');
+    var formularios = document.getElementById('perfil-cuenta');
+    if (aviso) aviso.style.display = sinPerfil ? 'block' : 'none';
+    if (formularios) formularios.style.display = sinPerfil ? 'none' : 'block';
+    mostrarErrorPerfil('');
+    mostrarAvisoPerfil('perfil-aviso', '');
+    mostrarAvisoPerfil('perfil-clave-error', '');
+    mostrarAvisoPerfil('perfil-clave-aviso', '');
+    return sinPerfil;
+  }
+
+  /* ---------- AVISO DE CLAVE PUESTA POR OTRA PERSONA (A7.2) ----------
+     `POST /api/login` devuelve `debe_cambiar_password` cuando la clave vigente
+     la escribió otra persona: el reset del admin del dispositivo o la clave de
+     emergencia de un estudiante. Decisión humana L1: el servidor NO bloquea
+     nada por esa marca, así que la única mitad que existe es este aviso, y por
+     eso no puede ser un aviso pasajero: se queda a la vista hasta que la
+     contraseña se cambia de verdad.
+
+     Sólo la vía `cuenta` (`/api/login`) lo devuelve: `/admin/login` no tiene
+     fila en `usuarios` ni perfil editable (S9). La marca se recuerda como
+     sí/no en la sesión; la contraseña no se guarda nunca. */
+  var MSG_CLAVE_TEMPORAL = 'Tu contraseña la estableció otra persona. Cámbiala ahora.';
+
+  function requiereCambioDeClave(modo, datos) {
+    if (modo !== 'cuenta') return false;
+    return !!(datos && datos.debe_cambiar_password === true);
+  }
+
+  function claveTemporalPendiente() {
+    return sessionStorage.getItem(CLAVE_TEMPORAL_KEY) === '1';
+  }
+
+  function marcarClaveTemporal(pendiente) {
+    if (pendiente) sessionStorage.setItem(CLAVE_TEMPORAL_KEY, '1');
+    else sessionStorage.removeItem(CLAVE_TEMPORAL_KEY);
+    return !!pendiente;
+  }
+
+  function mostrarAvisoClaveTemporal(visible) {
+    var caja = document.getElementById('aviso-clave-temporal');
+    if (!caja) return;
+    if (visible) {
+      // El texto entra al mostrarlo: la caja es `role="alert"` y así el lector
+      // de pantalla lo anuncia, igual que las demás cajas del panel.
+      var texto = document.getElementById('aviso-clave-temporal-texto');
+      if (texto) texto.textContent = MSG_CLAVE_TEMPORAL;
+    }
+    caja.style.display = visible ? 'block' : 'none';
+  }
+
+  /* La contraseña ya se cambió (o la sesión se cerró): la marca deja de aplicar. */
+  function olvidarClaveTemporal() {
+    sessionStorage.removeItem(CLAVE_TEMPORAL_KEY);
+    mostrarAvisoClaveTemporal(false);
+  }
+
+  /* Abrir «Mi perfil» y dejar el cursor en el formulario de contraseña que ya
+     existe: el cambio queda a un paso. La sesión del admin del dispositivo no
+     tiene ese formulario. */
+  function abrirCambioDeClave() {
+    if (sesionSinPerfil()) return false;
+    if (!activarTab('perfil')) return false;
+    var campo = document.getElementById('perfil-clave-actual');
+    if (campo && campo.focus) campo.focus();
+    return true;
+  }
+
+  function aplicarAvisoClaveTemporal() {
+    var pendiente = claveTemporalPendiente();
+    mostrarAvisoClaveTemporal(pendiente);
+    if (pendiente) abrirCambioDeClave();
+    return pendiente;
+  }
+
+  function iniciarPerfilDocente() {
+    if (aplicarPerfilSegunSesion()) return;  // admin del dispositivo: sin perfil
+    var usuario = sessionStorage.getItem('educonect_profesor_usuario') || '';
+    var campoUsuario = document.getElementById('perfil-usuario');
+    var campoNombre = document.getElementById('perfil-nombre');
+    if (campoUsuario) campoUsuario.value = usuario;
+    if (campoNombre && !campoNombre.value) {
+      campoNombre.value = sessionStorage.getItem(NOMBRE_DOCENTE_KEY) || usuario;
+    }
+  }
+
+  function guardarPerfilDocente() {
+    if (aplicarPerfilSegunSesion()) {
+      mostrarErrorPerfil(MSG_SIN_PERFIL);
+      return;
+    }
+    var campoNombre = document.getElementById('perfil-nombre');
+    var boton = document.getElementById('perfil-guardar');
+    var nombre = String(campoNombre.value || '').trim().replace(/\s+/g, ' ');
+    mostrarErrorPerfil('');
+    mostrarAvisoPerfil('perfil-aviso', '');
+    if (nombre.length < 2) {
+      mostrarErrorPerfil('Escribe un nombre de al menos 2 caracteres.');
+      campoNombre.focus();
+      return;
+    }
+    boton.disabled = true;
+    boton.textContent = 'Guardando…';
+    peticionPanel('/api/usuarios/me', 'PUT', { nombre: nombre }).then(function() {
+      sessionStorage.setItem(NOMBRE_DOCENTE_KEY, nombre);
+      document.getElementById('session-user').textContent = nombre;
+      mostrarAvisoPerfil('perfil-aviso', 'Perfil guardado.');
+    }).catch(function(e) {
+      if (e.message === 'Sesión vencida') return;
+      mostrarErrorPerfil(e.message);
+    }).finally(function() {
+      boton.disabled = false;
+      boton.textContent = 'Guardar perfil';
+    });
+  }
+
+  function cambiarClaveDocente() {
+    if (aplicarPerfilSegunSesion()) {
+      mostrarErrorPerfil(MSG_SIN_PERFIL);
+      return;
+    }
+    var actual = document.getElementById('perfil-clave-actual');
+    var nueva = document.getElementById('perfil-clave-nueva');
+    var repetir = document.getElementById('perfil-clave-repetir');
+    var boton = document.getElementById('perfil-clave-guardar');
+    var vActual = String(actual.value || '');
+    var vNueva = String(nueva.value || '');
+    var vRepetir = String(repetir.value || '');
+    mostrarAvisoPerfil('perfil-clave-aviso', '');
+    mostrarAvisoPerfil('perfil-clave-error', '');
+    if (!vActual || !vNueva || !vRepetir) {
+      mostrarAvisoPerfil('perfil-clave-error', 'Error: completa la contraseña actual, la nueva y su repetición.');
+      return;
+    }
+    if (vNueva !== vRepetir) {
+      limpiarClavesEnPantalla();
+      mostrarAvisoPerfil('perfil-clave-error', 'Error: la contraseña nueva y su repetición no coinciden.');
+      nueva.focus();
+      return;
+    }
+    if (vNueva.length < 4) {
+      mostrarAvisoPerfil('perfil-clave-error', 'Error: la contraseña nueva debe tener al menos 4 caracteres.');
+      return;
+    }
+    boton.disabled = true;
+    boton.textContent = 'Cambiando…';
+    // Aquí el 401 significa «la contraseña actual no coincide», no sesión vencida:
+    // no se cierra la sesión del docente por equivocarse en su propia clave.
+    fetch('/api/usuarios/me/credencial', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + authToken },
+      body: JSON.stringify({ actual: vActual, nueva: vNueva })
+    }).then(function(r) {
+      if (r.status === 401) throw new Error('La contraseña actual no es correcta.');
+      if (!r.ok) {
+        return r.text().then(function(t) { throw new Error(mensajeDeError(t, r.status)); });
+      }
+      return null;
+    }).then(function() {
+      limpiarClavesEnPantalla();
+      // A7.2: el cambio propio apaga la marca y con ella el aviso del panel.
+      olvidarClaveTemporal();
+      mostrarAvisoPerfil('perfil-clave-aviso', 'Contraseña cambiada. La próxima vez entra con la nueva.');
+    }).catch(function(e) {
+      limpiarClavesEnPantalla();
+      if (actual) actual.focus();
+      mostrarAvisoPerfil('perfil-clave-error', 'Error: ' + (e.message || 'no se pudo cambiar la contraseña.'));
+    }).finally(function() {
+      boton.disabled = false;
+      boton.textContent = 'Cambiar contraseña';
+    });
+  }
+
+  (function() {
+    var guardar = document.getElementById('perfil-guardar');
+    if (guardar) guardar.addEventListener('click', guardarPerfilDocente);
+    var cambiar = document.getElementById('perfil-clave-guardar');
+    if (cambiar) cambiar.addEventListener('click', cambiarClaveDocente);
+    var irAClave = document.getElementById('aviso-clave-temporal-ir');
+    if (irAClave) irAClave.addEventListener('click', abrirCambioDeClave);
+    ['perfil-clave-actual', 'perfil-clave-nueva', 'perfil-clave-repetir'].forEach(function(id) {
+      var campo = document.getElementById(id);
+      if (!campo) return;
+      campo.addEventListener('keydown', function(e) {
+        if (e.key === 'Enter') { e.preventDefault(); cambiarClaveDocente(); }
+      });
+    });
+    var campoNombre = document.getElementById('perfil-nombre');
+    if (campoNombre) {
+      campoNombre.addEventListener('keydown', function(e) {
+        if (e.key === 'Enter') { e.preventDefault(); guardarPerfilDocente(); }
+      });
+    }
+  })();
+
+  /* ---------- CUENTAS DE DOCENTES (S1/S9, T7)
+     El admin del dispositivo da de alta la cuenta de docente con usuario,
+     nombre y contraseña (S9) y reasigna la clave que el docente olvidó (S10).
+     La pestaña existe solo para esa sesión: para una cuenta de docente
+     `/admin/*` responde 403 por diseño, así que ni se muestra.
+     Ninguna clave se guarda ni se vuelve a pintar: se escribe, viaja y se
+     borra del formulario. */
+
+  function esAdminDelDispositivo() {
+    return modoDeLaSesion() === 'admin';
+  }
+
+  /* Muestra u oculta la pestaña según quién abrió la sesión. Si deja de ser la
+     del admin con la pestaña abierta, se cierra: dos `tab-content` activos a la
+     vez apilarían dos pantallas. */
+  function aplicarCuentasDocentesSegunSesion() {
+    var admin = esAdminDelDispositivo();
+    var boton = document.getElementById('tab-btn-cuentas-docentes');
+    var panel = document.getElementById('tab-cuentas-docentes');
+    if (boton) boton.style.display = admin ? '' : 'none';
+    if (!admin && panel && panel.classList.contains('active')) {
+      panel.classList.remove('active');
+      var botonDashboard = document.querySelector('.tab-btn[data-tab="dashboard"]');
+      if (botonDashboard) {
+        botonDashboard.classList.add('active');
+        botonDashboard.setAttribute('aria-selected', 'true');
+      }
+      var panelDashboard = document.getElementById('tab-dashboard');
+      if (panelDashboard) panelDashboard.classList.add('active');
+    }
+    return admin;
+  }
+
+  var MSG_SOLO_ADMIN_CUENTAS = 'Esta pestaña es del administrador del dispositivo y la sesión abierta no lo es. ' +
+    'Cierra sesión y entra marcando «Soy el administrador del dispositivo».';
+
+  /* Traduce una respuesta del servidor a una frase para el humano. No esconde
+     lo que el servidor explicó: en 422, 404, 429 y 500 se muestra su mensaje
+     (`mensajeDeError` ya resuelve JSON y texto plano); 401 y 403 añaden el
+     texto que hace falta para arreglar el problema. */
+  function mensajeErrorDocente(status, texto) {
+    var delServidor = (texto && String(texto).trim()) ? mensajeDeError(texto, status) : '';
+    if (status === 401) return MSG_SESION_VENCIDA;
+    if (status === 403) {
+      return MSG_SOLO_ADMIN_CUENTAS +
+        (delServidor ? ' El servidor respondió: «' + delServidor + '».' : '');
+    }
+    if (status === 422) {
+      return delServidor || 'El servidor rechazó los datos: revisa el usuario, el nombre y la contraseña.';
+    }
+    if (status === 429) return delServidor || 'Demasiados intentos. Espera 1 minuto y vuelve a intentar.';
+    if (status === 404) return delServidor || 'Esa cuenta ya no existe en este dispositivo.';
+    return delServidor || ('No fue posible completar la operación (HTTP ' + status + ').');
+  }
+
+  /* Un fallo de red o de tiempo no trae estado ni cuerpo: se conserva el
+     mensaje que ya trae el error. */
+  function mensajeDeFalloDocente(e) {
+    if (e && typeof e.status === 'number') return mensajeErrorDocente(e.status, e.cuerpo);
+    if (e && e.message) return e.message;
+    return 'No fue posible completar la operación.';
+  }
+
+  function mensajeDocenteCreado(usuario) {
+    return 'Cuenta de docente creada: «' + String(usuario) + '». Ya puede entrar al panel con su contraseña; ' +
+      'la clave no se vuelve a mostrar en esta pantalla.';
+  }
+
+  function mensajeClaveReasignada(usuario) {
+    return 'Contraseña reasignada a «' + String(usuario) + '». El docente deberá cambiarla al entrar: ' +
+      'queda marcada como clave de emergencia.';
+  }
+
+  var docenteClaveActual = null;
+
+  /* Las cajas de aviso y de error se pintan con `textContent`: nunca HTML, así
+     que un nombre raro no puede inyectar nada. */
+  function mostrarAvisoDocente(id, mensaje) {
+    var caja = document.getElementById(id);
+    if (!caja) return;
+    caja.textContent = mensaje || '';
+    caja.style.display = mensaje ? 'block' : 'none';
+  }
+
+  function cargarDocentes() {
+    var cargando = document.getElementById('docentes-cargando');
+    var tabla = document.getElementById('docentes-table');
+    mostrarAvisoDocente('docentes-error', '');
+    if (cargando) cargando.style.display = 'block';
+    peticionPanel('/admin/usuarios').then(function(datos) {
+      if (cargando) cargando.style.display = 'none';
+      renderDocentes(datos);
+    }).catch(function(e) {
+      if (cargando) cargando.style.display = 'none';
+      if (e.message === 'Sesión vencida') return;
+      mostrarAvisoDocente('docentes-error', mensajeDeFalloDocente(e));
+      if (tabla) tabla.innerHTML = '<div class="empty-box">No se pudo cargar la lista de docentes.</div>';
+    });
+  }
+
+  function renderDocentes(datos) {
+    var cont = document.getElementById('docentes-table');
+    if (!cont) return;
+    var lista = (datos && datos.usuarios) || [];
+    var meta = document.getElementById('docentes-meta');
+    if (meta) meta.textContent = lista.length + ' docente' + (lista.length === 1 ? '' : 's');
+    if (!lista.length) {
+      cont.innerHTML = '<div class="empty-box">Todavía no hay cuentas de docente en este dispositivo. ' +
+        'Crea la primera con el formulario de arriba.</div>';
+      return;
+    }
+    var html = '<table><thead><tr>' +
+      '<th>Usuario</th><th>Nombre</th><th>Estado</th><th>Acción</th>' +
+      '</tr></thead><tbody>';
+    lista.forEach(function(d) {
+      var usuario = d.usuario || '';
+      var nombre = d.nombre || usuario;
+      var estado = d.estado || '—';
+      var estadoBadge = estado === 'activo'
+        ? '<span class="badge badge-sage">Activo</span>'
+        : '<span class="badge badge-gray">' + escapeHTML(estado) + '</span>';
+      html += '<tr>' +
+        '<td><strong>' + escapeHTML(usuario) + '</strong></td>' +
+        '<td>' + escapeHTML(nombre) + '</td>' +
+        '<td>' + estadoBadge + '</td>' +
+        '<td><button class="btn btn-secondary btn-sm" type="button"' +
+          ' data-docente-id="' + escapeAttr(d.id) + '"' +
+          ' data-docente-usuario="' + escapeAttr(usuario) + '"' +
+          ' data-docente-nombre="' + escapeAttr(nombre) + '"' +
+          ' aria-label="Reasignar la contraseña de ' + escapeAttr(nombre + ' (' + usuario + ')') + '">' +
+          'Reasignar contraseña</button></td>' +
+        '</tr>';
+    });
+    html += '</tbody></table>';
+    cont.innerHTML = html;
+    cont.querySelectorAll('[data-docente-id]').forEach(function(boton) {
+      boton.addEventListener('click', function() {
+        abrirClaveDocente(boton.dataset.docenteId, boton.dataset.docenteUsuario, boton.dataset.docenteNombre);
+      });
+    });
+  }
+
+  function limpiarAvisosDocente() {
+    mostrarAvisoDocente('docente-error', '');
+    mostrarAvisoDocente('docente-aviso', '');
+    mostrarAvisoDocente('docentes-error', '');
+    mostrarAvisoDocente('docentes-aviso', '');
+    mostrarAvisoDocente('docente-clave-error', '');
+  }
+
+  function crearDocente(evento) {
+    if (evento && evento.preventDefault) evento.preventDefault();
+    var campoUsuario = document.getElementById('docente-usuario');
+    var campoNombre = document.getElementById('docente-nombre');
+    var campoClave = document.getElementById('docente-password');
+    var boton = document.getElementById('docente-crear');
+    var usuario = String(campoUsuario.value || '').trim();
+    var nombre = String(campoNombre.value || '').trim();
+    var clave = String(campoClave.value || '');
+    limpiarAvisosDocente();
+    if (!usuario || !nombre || !clave) {
+      limpiarClavesEnPantalla();
+      mostrarAvisoDocente('docente-error', 'Completa el usuario, el nombre y la contraseña del docente.');
+      (!usuario ? campoUsuario : (!nombre ? campoNombre : campoClave)).focus();
+      return;
+    }
+    if (clave.length < 4) {
+      limpiarClavesEnPantalla();
+      mostrarAvisoDocente('docente-error', 'La contraseña debe tener al menos 4 caracteres.');
+      campoClave.focus();
+      return;
+    }
+    boton.disabled = true;
+    boton.textContent = 'Creando…';
+    peticionPanel('/admin/usuarios', 'POST', { usuario: usuario, nombre: nombre, password: clave })
+      .then(function(creado) {
+        limpiarClavesEnPantalla();
+        campoUsuario.value = '';
+        campoNombre.value = '';
+        mostrarAvisoDocente('docente-aviso', mensajeDocenteCreado((creado && creado.usuario) || usuario));
+        campoUsuario.focus();
+        cargarDocentes();
+      })
+      .catch(function(e) {
+        limpiarClavesEnPantalla();
+        if (e.message === 'Sesión vencida') return;
+        mostrarAvisoDocente('docente-error', mensajeDeFalloDocente(e));
+      })
+      .finally(function() {
+        boton.disabled = false;
+        boton.textContent = 'Crear cuenta';
+      });
+  }
+
+  function abrirClaveDocente(id, usuario, nombre) {
+    docenteClaveActual = { id: id, usuario: usuario, nombre: nombre };
+    limpiarAvisosDocente();
+    var detalle = document.getElementById('docente-clave-detalle');
+    if (detalle) {
+      detalle.textContent = 'Docente: ' + nombre + ' (' + usuario + '). Escribe la contraseña nueva; ' +
+        'el docente tendrá que cambiarla cuando entre.';
+    }
+    var panel = document.getElementById('docente-clave-panel');
+    if (panel) panel.style.display = 'block';
+    var campo = document.getElementById('docente-clave-nueva');
+    if (campo) { campo.value = ''; campo.focus(); }
+    if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function cerrarClaveDocente() {
+    docenteClaveActual = null;
+    limpiarClavesEnPantalla();
+    mostrarAvisoDocente('docente-clave-error', '');
+    var panel = document.getElementById('docente-clave-panel');
+    if (panel) panel.style.display = 'none';
+  }
+
+  function guardarClaveDocente() {
+    if (!docenteClaveActual) return;
+    var campo = document.getElementById('docente-clave-nueva');
+    var boton = document.getElementById('docente-clave-guardar');
+    var docente = docenteClaveActual;
+    var nueva = String((campo && campo.value) || '');
+    mostrarAvisoDocente('docente-clave-error', '');
+    if (!nueva) {
+      limpiarClavesEnPantalla();
+      mostrarAvisoDocente('docente-clave-error', 'Escribe la contraseña nueva del docente.');
+      if (campo) campo.focus();
+      return;
+    }
+    if (nueva.length < 4) {
+      limpiarClavesEnPantalla();
+      mostrarAvisoDocente('docente-clave-error', 'La contraseña debe tener al menos 4 caracteres.');
+      if (campo) campo.focus();
+      return;
+    }
+    boton.disabled = true;
+    boton.textContent = 'Guardando…';
+    peticionPanel('/admin/usuarios/' + encodeURIComponent(docente.id) + '/credencial', 'PUT', { nueva: nueva })
+      .then(function() {
+        limpiarClavesEnPantalla();
+        cerrarClaveDocente();
+        mostrarAvisoDocente('docentes-aviso', mensajeClaveReasignada(docente.usuario));
+        cargarDocentes();
+      })
+      .catch(function(e) {
+        limpiarClavesEnPantalla();
+        if (e.message === 'Sesión vencida') return;
+        mostrarAvisoDocente('docente-clave-error', mensajeDeFalloDocente(e));
+      })
+      .finally(function() {
+        boton.disabled = false;
+        boton.textContent = 'Guardar contraseña';
+      });
+  }
+
+  (function() {
+    var form = document.getElementById('docente-form');
+    if (form) form.addEventListener('submit', crearDocente);
+    var guardar = document.getElementById('docente-clave-guardar');
+    if (guardar) guardar.addEventListener('click', guardarClaveDocente);
+    var cancelar = document.getElementById('docente-clave-cancelar');
+    if (cancelar) cancelar.addEventListener('click', cerrarClaveDocente);
+    var campoClave = document.getElementById('docente-clave-nueva');
+    if (campoClave) {
+      campoClave.addEventListener('keydown', function(e) {
+        if (e.key === 'Enter') { e.preventDefault(); guardarClaveDocente(); }
+        if (e.key === 'Escape') { e.preventDefault(); cerrarClaveDocente(); }
+      });
+    }
+  })();
 
   /* ---------- INIT ---------- */
   if (authToken) {

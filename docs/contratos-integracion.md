@@ -36,6 +36,17 @@ Verificado por lectura del código, no por suposición:
 | El progreso se identifica con un texto libre | `Progreso { usuario: String, curso_id: i64 }` en `src/models.rs:25-31`; UPSERT sobre `(usuario, curso_id)` en `src/db.rs` | El identificador actual no es estable ni único. Es el principal obstáculo para la sincronización |
 | Los cursos usan identificador numérico | `Curso { id: i64 }` en `src/models.rs:7-13` | No se puede usar el `id` numérico como identificador global entre nodos |
 | El error de API tiene una sola forma | `ApiError { error: String }` en `src/models.rs:35-37` | Un sobre `{success, data, error}` rompe a todos los consumidores actuales |
+
+> **Corrección posterior (rama `feat/dev2-profesor-alumno`).** La **primera fila ya no describe el código**:
+> existen `usuarios` con rol único (`estudiante`, `docente`, `admin`), y `POST /api/login` emite tokens que
+> llevan `rol`. El campo es opcional con `serde(default)`, así que los tokens ya emitidos por `/admin/login`
+> —que sigue existiendo para el administrador del dispositivo— siguen siendo válidos. La **segunda fila sigue
+> vigente**: `progreso` no se migró y sigue identificándose por texto libre. Lo que cambió es que ahora existe
+> la tabla `intentos`, que sí atribuye por `usuario_id`, y por eso el seguimiento académico ya no depende del
+> nombre tipeado.
+>
+> Este documento está fechado contra `fix/portable-runtime-baseline` (`a27adec`); las filas de arriba eran
+> correctas para esa base. Si algo de aquí y el código discrepan, manda el código.
 | Los roles no existen en el modelo de datos | No hay columna de rol ni tabla de roles; `admin_usuarios` solo cubre administración | La distinción profesor/alumno es una decisión de esquema, no de pantallas |
 | `ADMIN_INITIAL_PASSWORD` es obligatoria por diseño | `src/db.rs:369-395`; prueba explícita `debe rechazar el arranque sin ADMIN_INITIAL_PASSWORD` en `src/db.rs:1173` | **No se relaja la validación. Se provisiona la variable** |
 | `JWT_SECRET` es obligatoria y se valida | `src/config.rs:17-49` (`jwt_secret_requerido`) | Mismo criterio: se provisiona, no se hace opcional |

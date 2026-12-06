@@ -1,6 +1,6 @@
 # D-05 — Perfiles Docker Core / Full (Persona C — backend e integración)
 
-Feature ODD. Alcance de este documento: D-05 completo. Lo que se ejecuta ahora es **sólo D-05a**.
+Feature ODD. Alcance de este documento: D-05 completo. Estado a 2026-12-06: **D-05a, D-05b y D-05c entregadas** (T1, T2, T3); D-05d, D-05e y D-05f siguen abiertas (T4, T5, T6).
 
 Documento de referencia: `.git/coordinacion/tareas/D05.md` (diseño acordado), mensajes `pi-006`
 (propuesta de perfiles), `pi-008` (ratificación y criterios de aceptación) y `pi-009` (ajustes y
@@ -27,14 +27,33 @@ códigos de `motivo`). Base de partida registrada: `main` @ `dc38c9e`.
 
 | ID | Tarea | Specs | Ruta | Commit |
 |---|---|---|---|---|
-| T1 | **D-05a** — `Dockerfile` multi-etapa con targets `core` y `full` (`rust-builder` → `runtime-base` → `core`/`full`); `core` sin `libzim` ni feature, `full` con `--features zim` y `libzim`; ningún `.zim` dentro de la imagen; contenido sólo por montaje externo en `full`; compose por perfil; el mismo chequeo exige resultados **opuestos** en las dos patas | S1-S10, S13, S14 | `Dockerfile`, `Dockerfile.local`, `docker-compose*.yml` | — |
-| T2 | **D-05b** — fixture ZIM mínimo con procedencia, licencia y sha256 | — | `tests/fixtures/` | — |
-| T3 | **D-05c** — CI diferenciado con las siete detecciones | — | `.github/workflows/ci.yml`, `scripts/` | — |
+| T1 | **D-05a** — `Dockerfile` multi-etapa con targets `core` y `full` (`rust-builder` → `runtime-base` → `core`/`full`); `core` sin `libzim` ni feature, `full` con `--features zim` y `libzim`; ningún `.zim` dentro de la imagen; contenido sólo por montaje externo en `full`; compose por perfil; el mismo chequeo exige resultados **opuestos** en las dos patas | S1-S10, S13, S14 | `Dockerfile`, `Dockerfile.local`, `docker-compose*.yml` | daf166c |
+| T2 | **D-05b** — fixture ZIM mínimo con procedencia, licencia y sha256 | — | `tests/fixtures/` | 9e86a3d |
+| T3 | **D-05c** — CI diferenciado con las siete detecciones | — | `.github/workflows/ci.yml`, `scripts/` | d5b8dd2 |
 | T4 | **D-05d** — `/api/capacidades` (espera a D-03, ya en `main`) | — | `src/main.rs` | — |
 | T5 | **D-05e** — el frontend consume las capacidades | — | `edu-conect-rural-dashboard/`, `static/` | — |
 | T6 | **D-05f** — `install.sh` consciente del perfil + actualización de T7 | — | `install.sh`, `docs/` | — |
 
-T2 a T6 están **pendientes y no se tocan** en este cambio (S12).
+T4 a T6 siguen **pendientes** y no se tocaron en las unidades entregadas (S12). El detalle verificado
+de cada una está en la sección siguiente.
+
+## Estado verificado (2026-12-06)
+
+Reconciliación contra el código. El encabezado de este documento decía «lo que se ejecuta ahora es sólo
+D-05a» cuando D-05b (L4) y D-05c (L3) ya estaban entregadas y verificadas.
+
+| ID | Estado | Evidencia | Qué falta |
+|---|---|---|---|
+| T1 (D-05a) | **CUMPLIDA** | `Dockerfile:61` `binario-core`, `:65-66` `binario-full` con `--features zim`, `:153` target `full` (instala `libzim8` en `:156`), `:176` target `core`; ningún `.zim` copiado (`:127` sólo `modulos/`); `docker-compose.yml:29` `target: ${EDUCONECT_PROFILE:-core}` y ZIM por montaje externo (`:10-17`) | — |
+| T2 (D-05b) | **CUMPLIDA** | `tests/fixtures/zim/` versionado: `fixture_d05b.zim` (37 777 B, `sha256 16c061a95a897967fc92e690a4702f12f90178998092fcf51a916f3f95b9893b`, recomputado en esta verificación y coincidente), `LICENCIA.md`, `FICHA.md`, `generar-fixture.py`, cuatro páginas fuente y `.gitignore` que exceptúa sólo ese binario | — |
+| T3 (D-05c) | **CUMPLIDA** | `ci.yml:94` job `docker`; `:118` `--target core`, `:126` `--target full`; sondas `verificar-perfiles.sh`, `autoprueba-d05c.sh`, `esperar-salud.sh`, `verificar-configuracion.sh`, `verificar-aislamiento-buildkit.sh` (`ci.yml:139,148,149,158,167-168,175`) | — |
+| T4 (D-05d) | **ABIERTA** | `grep capacidades src/main.rs` → 0 apariciones. El contrato existe sólo como documento (`docs/equipo/contratos/api-capacidades-v1.md`) | Ruta `/api/capacidades` en `src/main.rs` |
+| T5 (D-05e) | **ABIERTA** | `grep capacidades` en `static/` → 0; el dashboard sólo lee `modulos/*/manifest.json` | Consumo de capacidades en el frontend |
+| T6 (D-05f) | **ABIERTA** | `install.sh:373-406` sólo conoce `download-content` con los niveles `mini`, `schools` y `full` — perfiles de **contenido**, no de build | Lógica de perfil core/full en el instalador, y actualización de T7 de `fase0` |
+
+**Consecuencia de las tres abiertas:** hoy no hay ninguna superficie —ni API ni UI— que le diga al
+producto ni al operador qué capacidades tiene la build que está corriendo. La degradación existe y es
+correcta (503 explícito en `/zim/*`), pero se descubre llamando a la ruta, no consultándola.
 
 ## Log
 
@@ -217,3 +236,22 @@ que son las que hay en este host); ningún lector de ZIM abre el paquete en el r
 `kiwix-serve` y `/api/wikipedia/search` siguen sin medirse, como en D-05b. No se tocaron `src/`, el
 frontend, `install.sh` ni el contrato de capacidades (S11), ni `esperar-salud.sh`, ni los otros dos
 verificadores de D-05c.
+
+**L5 — Reconciliación del estado real (2026-12-06).** El encabezado decía «lo que se ejecuta ahora es
+sólo D-05a» con D-05b y D-05c ya entregadas. Corregido, junto con la columna de commits vacía de T1, T2
+y T3 (`daf166c`, `9e86a3d`, `d5b8dd2`).
+
+Verificación de esta pasada, sin reconstruir imágenes:
+
+- **T1:** los cuatro targets existen y el aislamiento de contenido ZIM sigue por montaje externo
+  (`Dockerfile:61,65-66,153,156,176`; `docker-compose.yml:10-17,29`).
+- **T2:** el fixture está versionado y su `sha256` recomputado es exactamente el declarado
+  (`16c061a9…93b`, 37 777 B). Es la única pieza binaria del repositorio y su `.gitignore` exceptúa sólo
+  ese archivo.
+- **T3:** el job `docker` del CI referencia las cinco sondas y los dos targets.
+
+**Las tres restantes siguen abiertas y sin cambios** (T4, T5, T6). No hay `/api/capacidades` en `src/`
+ni consumo de capacidades en `static/` ni en el dashboard, y `install.sh` sólo distingue perfiles de
+descarga de contenido, no de build. Eso significa que el contrato
+`docs/equipo/contratos/api-capacidades-v1.md` describe una API **que todavía no existe**, y es el único
+punto donde este documento se contradice con la documentación de contratos.

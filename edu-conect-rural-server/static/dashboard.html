@@ -176,6 +176,18 @@
       </a>
     </div>
 
+    <!-- Sección: Mi cuenta -->
+    <div class="sidebar-section">
+      <div class="sidebar-section-title">MI CUENTA</div>
+      <a href="#perfil" data-view="perfil" class="sidebar-item sidebar-item-sm">
+        <span class="sidebar-item-icon">👤</span>
+        <div class="sidebar-item-text">
+          <span class="sidebar-item-title">Mi perfil</span>
+          <span class="sidebar-item-desc">Grado, idioma y contraseña</span>
+        </div>
+      </a>
+    </div>
+
     <!-- Footer con toggle -->
     <div class="sidebar-footer">
       <label class="toggle-rol" id="toggle-rol">
@@ -202,6 +214,10 @@
       </div>
       <span class="conn-badge" id="conn-badge">✅ Servidor Local</span>
     </header>
+
+    <!-- Aviso de sesión (R3-001): si el navegador no deja guardar la sesión, se
+         dice aquí; la página sigue funcionando con el token en memoria. -->
+    <p class="sesion-aviso" id="sesion-aviso" role="status" aria-live="polite" hidden></p>
 
     <!-- Contenedor dinámico de vistas -->
     <div id="view-container">
@@ -306,6 +322,58 @@
         <div class="empty-state" id="progreso-empty" style="display:none;">Aún no tienes progreso guardado. ¡Empieza un curso!</div>
       </section>
 
+      <!-- Vista Mi perfil (S8 grado/idioma, S10 cambio de clave, S12 aviso) -->
+      <section id="view-perfil" class="view-section view-hidden">
+        <div class="section-title">👤 Mi perfil</div>
+
+        <div class="perfil-sin-sesion" id="perfil-sin-sesion" hidden>
+          <p>Entra con tu usuario y tu contraseña para ver y cambiar tu perfil.</p>
+          <button class="quiz-primary" id="perfil-entrar-sesion" type="button">Entrar con mi cuenta</button>
+        </div>
+
+        <div id="perfil-con-sesion" hidden>
+          <div class="perfil-aviso" id="perfil-aviso-emergencia" role="alert" hidden></div>
+
+          <div class="perfil-cards">
+            <div class="perfil-card">
+              <h2 class="perfil-titulo">Mis datos</h2>
+              <p class="perfil-hint">Tu usuario es tu identidad y no se puede cambiar. Tu grado y tu idioma sí: cámbialos cuando quieras.</p>
+              <p class="perfil-cuenta">Usuario: <strong id="perfil-cuenta">—</strong></p>
+              <form id="perfil-form" novalidate>
+                <label class="perfil-label" for="perfil-grado">Grado</label>
+                <input class="perfil-input" id="perfil-grado" maxlength="20" autocomplete="off" placeholder="Ej.: 5°">
+                <label class="perfil-label" for="perfil-idioma">Idioma</label>
+                <select class="perfil-input" id="perfil-idioma">
+                  <option value="">Sin declarar</option>
+                  <option value="es">Español</option>
+                  <option value="wayuunaiki">Wayuunaiki</option>
+                </select>
+                <p class="perfil-hint">Deja un campo en blanco si no quieres cambiarlo.</p>
+                <button class="quiz-primary" id="perfil-guardar" type="submit">Guardar cambios</button>
+              </form>
+              <p class="perfil-estado" id="perfil-estado" role="status" aria-live="polite"></p>
+              <p class="perfil-error" id="perfil-error" role="alert"></p>
+            </div>
+
+            <div class="perfil-card">
+              <h2 class="perfil-titulo">Cambiar contraseña</h2>
+              <p class="perfil-hint">Necesitas tu contraseña actual. La nueva la eliges tú: nadie más la sabrá.</p>
+              <form id="perfil-clave-form" novalidate>
+                <label class="perfil-label" for="perfil-clave-actual">Contraseña actual</label>
+                <input class="perfil-input" id="perfil-clave-actual" type="password" maxlength="72" autocomplete="current-password">
+                <label class="perfil-label" for="perfil-clave-nueva">Contraseña nueva</label>
+                <input class="perfil-input" id="perfil-clave-nueva" type="password" maxlength="72" autocomplete="new-password">
+                <label class="perfil-label" for="perfil-clave-repetir">Repite la contraseña nueva</label>
+                <input class="perfil-input" id="perfil-clave-repetir" type="password" maxlength="72" autocomplete="new-password">
+                <button class="quiz-primary" id="perfil-clave-guardar" type="submit">Cambiar contraseña</button>
+              </form>
+              <p class="perfil-estado" id="perfil-clave-estado" role="status" aria-live="polite"></p>
+              <p class="perfil-error" id="perfil-clave-error" role="alert"></p>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- Vista Videos Descargados -->
       <section id="view-youtube" class="view-section view-hidden">
         <div class="section-title">📺 Videos Descargados</div>
@@ -346,21 +414,60 @@
   </main>
 
   <!-- Overlays / Modals -->
-  <!-- Identidad local del estudiante -->
+  <!-- Identidad local del estudiante (S14: login real, token en sessionStorage) -->
   <div class="modal-overlay" id="student-profile-modal">
     <div class="modal confirm-modal" role="dialog" aria-modal="true" aria-labelledby="student-profile-title">
       <div class="modal-header">
         <span class="modal-title" id="student-profile-title">¿Quién está aprendiendo?</span>
       </div>
       <form class="modal-body" id="student-profile-form" style="padding:24px 20px;">
-        <p style="color:var(--text-muted);margin-bottom:14px;">Escribe el nombre con el que aparecerá tu progreso ante el profesor.</p>
-        <label for="student-profile-name" style="display:block;font-weight:600;margin-bottom:6px;">Nombre del estudiante</label>
-        <input id="student-profile-name" maxlength="40" autocomplete="name" required
-          style="width:100%;padding:11px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card,#fff);color:var(--text);font-size:1rem;">
+        <div class="student-tabs" role="tablist" aria-label="Entrar o crear cuenta">
+          <button class="student-tab" type="button" role="tab" id="student-tab-login"
+            aria-controls="student-pane-login" aria-selected="true">Ya tengo cuenta</button>
+          <button class="student-tab" type="button" role="tab" id="student-tab-registro"
+            aria-controls="student-pane-registro" aria-selected="false" tabindex="-1">Crear cuenta</button>
+        </div>
+
+        <div id="student-pane-login" role="tabpanel" aria-labelledby="student-tab-login" tabindex="0">
+          <p style="color:var(--text-muted);margin:0 0 14px;">Entra con tu usuario y tu contraseña. Tu avance quedará a tu nombre.</p>
+          <label for="student-login-usuario" style="display:block;font-weight:600;margin-bottom:6px;">Usuario</label>
+          <input id="student-login-usuario" name="usuario" maxlength="40" autocomplete="username"
+            autocapitalize="none" autocorrect="off" spellcheck="false"
+            style="width:100%;padding:11px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card,#fff);color:var(--text);font-size:1rem;">
+          <label for="student-login-password" style="display:block;font-weight:600;margin:12px 0 6px;">Contraseña</label>
+          <input id="student-login-password" name="password" type="password" maxlength="72" autocomplete="current-password"
+            style="width:100%;padding:11px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card,#fff);color:var(--text);font-size:1rem;">
+        </div>
+
+        <div id="student-pane-registro" role="tabpanel" aria-labelledby="student-tab-registro" tabindex="0" hidden>
+          <p style="color:var(--text-muted);margin:0 0 14px;">Crea tu cuenta. El nombre es el que aparecerá en tu progreso ante el profesor; puede repetirse.</p>
+          <label for="student-registro-usuario" style="display:block;font-weight:600;margin-bottom:6px;">Usuario</label>
+          <input id="student-registro-usuario" name="usuario-nuevo" maxlength="40" autocomplete="username"
+            autocapitalize="none" autocorrect="off" spellcheck="false"
+            style="width:100%;padding:11px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card,#fff);color:var(--text);font-size:1rem;">
+          <label for="student-profile-name" style="display:block;font-weight:600;margin:12px 0 6px;">Nombre del estudiante</label>
+          <input id="student-profile-name" maxlength="40" autocomplete="name"
+            style="width:100%;padding:11px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card,#fff);color:var(--text);font-size:1rem;">
+          <label for="student-registro-password" style="display:block;font-weight:600;margin:12px 0 6px;">Contraseña</label>
+          <input id="student-registro-password" name="password-nueva" type="password" maxlength="72" autocomplete="new-password"
+            style="width:100%;padding:11px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card,#fff);color:var(--text);font-size:1rem;">
+          <label for="student-registro-grado" style="display:block;font-weight:600;margin:12px 0 6px;">Grado (opcional)</label>
+          <input id="student-registro-grado" maxlength="20" autocomplete="off" placeholder="Ej.: 5°"
+            style="width:100%;padding:11px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card,#fff);color:var(--text);font-size:1rem;">
+          <label for="student-registro-idioma" style="display:block;font-weight:600;margin:12px 0 6px;">Idioma (opcional)</label>
+          <select id="student-registro-idioma"
+            style="width:100%;padding:11px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card,#fff);color:var(--text);font-size:1rem;">
+            <option value="">Sin declarar</option>
+            <option value="es">Español</option>
+            <option value="wayuunaiki">Wayuunaiki</option>
+          </select>
+        </div>
+
         <div id="student-profile-error" style="display:none;color:var(--danger);font-size:.82rem;margin-top:8px;" role="alert"></div>
-        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:18px;">
+        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:18px;flex-wrap:wrap;">
+          <button class="modal-btn modal-btn-secondary" id="student-profile-logout" type="button" style="display:none;">Cerrar sesión</button>
           <button class="modal-btn modal-btn-secondary" id="student-profile-cancel" type="button">Cancelar</button>
-          <button class="modal-btn modal-btn-primary" type="submit">Guardar nombre</button>
+          <button class="modal-btn modal-btn-primary" id="student-profile-submit" type="button">Entrar</button>
         </div>
       </form>
     </div>

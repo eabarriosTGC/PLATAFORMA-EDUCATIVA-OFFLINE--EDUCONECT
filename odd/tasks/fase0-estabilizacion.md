@@ -23,16 +23,41 @@ Documento de referencia: `docs/propuesta-windpeshi-innova.md` (Fase 0), `docs/co
 
 | ID | Tarea | Specs | Ruta | Commit |
 |---|---|---|---|---|
-| T1 | Contratos de integración acordados (identidad, datos, API) | S5, S6 | `docs/contratos-integracion.md` | — |
+| T1 | Contratos de integración acordados (identidad, datos, API) | S5, S6 | `docs/contratos-integracion.md` | 859ae2b |
 | T2 | Provisionar `JWT_SECRET` y `ADMIN_INITIAL_PASSWORD` en instalador, compose y CI sin relajar las validaciones existentes | S3, S10 | `edu-conect-rural-server/install.sh`, `docker-compose*.yml`, `.github/workflows/ci.yml` | — |
-| T3 | Layout portable: raíz de aplicación derivada del ejecutable (no del CWD) y lanzadores por plataforma — systemd en Linux, `.bat`/`.ps1` en Windows. Un solo template, defaults bajo la raíz | S3, S4, S11 | `install.sh`, `deploy/educonect.service`, `deploy/windows/`, `src/config.rs` | — |
-| T4 | Servir `modulos/`, `static/`, `dashboard/` y `data/` desde la raíz de aplicación explícita | S4, S11 | `edu-conect-rural-server/src/main.rs`, `config.rs` | — |
+| T3 | Layout portable: raíz de aplicación derivada del ejecutable (no del CWD) y lanzadores por plataforma — systemd en Linux, `.bat`/`.ps1` en Windows. Un solo template, defaults bajo la raíz | S3, S4, S11 | `install.sh`, `deploy/educonect.service`, `deploy/windows/`, `src/config.rs` | 5dc9087 |
+| T4 | Servir `modulos/`, `static/`, `dashboard/` y `data/` desde la raíz de aplicación explícita | S4, S11 | `edu-conect-rural-server/src/main.rs`, `config.rs` | 5dc9087 |
 | T5 | Implementar la ruta de descarga de archivos de curso | S4 | `src/main.rs`, `static/js/curso-viewer.js` | — |
 | T6 | Re-sembrar el catálogo con identificadores reales | S4 | `edu-conect-rural-server/seeds/002_modulos.sql` | — |
-| T7 | Matriz de funciones por plataforma: qué se degrada fuera de Linux (`libzim`, `espeak-ng`, `ffmpeg`, `yt-dlp`) | S11 | `docs/` | — |
+| T7 | Matriz de funciones por plataforma: qué se degrada fuera de Linux (`libzim`, `espeak-ng`, `ffmpeg`, `yt-dlp`) | S11 | `docs/` | 82bfd27 |
 | T8 | Arranque reproducible en al menos dos entornos (Linux y Windows), con evidencia registrada | S1, S9, S11 | — | — |
 | T9 | Traer al repo la receta de compilación cruzada de Windows: `Dockerfile.win`, servicio `win` del compose y verificación de que compila desde cero en un directorio limpio. Hoy vive en `~/educonect-dev-env`, fuera de git, y por eso nadie más puede reproducirla | S1, S9, S10, S11 | `docker/windows/` | 9c08fcb |
 | T10 | Una sola identidad de fila en el diccionario: migración versionada que deduplica conservando el `id` mínimo por `(palabra, tipo, categoria)` y **después** crea el índice único, con `rebuild` de FTS5; y corrección de `docs/sprint2/decisiones-arquitectura.md`, que al abrirse T10 afirmaba que el arranque «continúa si las semillas no son críticas» cuando `db.rs` es todo o nada (L6; texto corregido en `b35f253`) | S6, S10 | `edu-conect-rural-server/seeds/`, `edu-conect-rural-server/tests/`, `docs/sprint2/decisiones-arquitectura.md` | b35f253 |
+
+## Estado verificado (2026-12-06)
+
+Reconciliación contra el código. La tabla de tareas de arriba decía `—` en el commit de T1–T8 aunque
+T1, T3, T4 y T7 ya estaban en la rama; esta tabla es el estado real, no el que el documento suponía.
+
+| ID | Estado | Evidencia | Qué falta |
+|---|---|---|---|
+| T1 | **CUMPLIDA** | `docs/contratos-integracion.md:59` §2 identidad, `:125` §3 datos, `:171` §4 API, `:255` frontera Firebase | — |
+| T2 | **PARCIAL** | `install.sh:333-341` escribe ambos secretos **sólo si el operador los pasa** (si no: `warn`, no genera). `deploy/windows/instalar-tarea.ps1:109-116` sí los genera. CI prueba que la validación sigue intacta (`tests/docker/verificar-perfiles.sh:483`, `ci.yml:171`) | `docker-compose.yml:41` sigue pasando `ADMIN_INITIAL_PASSWORD=${...:-}` vacío: falla ruidosamente en volumen nuevo, pero no lo provisiona |
+| T3 | **CUMPLIDA** | `src/config.rs:440-472` deriva la raíz de `current_exe()` y rechaza `APP_ROOT` relativa o inexistente; `deploy/windows/educonect.bat` + `instalar-tarea.ps1`; `install.sh:10-30,316,347` es el template único y `deploy/educonect.service` la copia que `tests/instalador.sh` exige idéntica | — |
+| T4 | **CUMPLIDA** | `src/main.rs:636` `/modulos` ← `app_root/modulos`, `:647` `/static` ← `app_root/static`, `:652` fallback `ServeDir(frontend_path)` con `frontend_path = app_root.join("frontend")` (`src/config.rs:730`); datos por `paths` (`:637`, `:638`) | Sirve `frontend/`, no un `dashboard/` literal |
+| T5 | **ABIERTA** | El router sólo tiene `/api/cursos` (`src/main.rs:546`) y `/api/cursos/{id}` (`:547`); `cursos/{id}/archivo` no existe. El visor la llama en `static/js/curso-viewer.js:97,205,231,244,350` → **404 en producción hoy** | Handler `/api/cursos/{id}/archivo` y decidir el layout (`seeds/001_cursos.sql:9,16,23,30,37` declara `/contenido/*.pdf`, el visor pide `/api/cursos/{id}/archivo`) |
+| T6 | **ABIERTA** | `seeds/002_modulos.sql` no se toca desde el import inicial (`790a93d`). De sus 37 filas, 21 prefijos coinciden con directorios reales y **16 apuntan a directorios inexistentes** (`modulo-vocales`, `modulo-mili`, `modulo-lagarto`, `modulo-pintor`, `modulo-rana`, `modulo-raton-perez`, `modulo-caracol`, `modulo-mirringa`, `modulo-conteo-wayuu`, `modulo-cangrejitos`, `modulo-geometria`, `modulo-sumas-semillas`, `modulo-formas-entorno`, `modulo-patrones-wayuu`, `modulo-medidas`, `modulo1-agua`) | Re-sembrar con los identificadores reales y decidir qué hacer con ~34 directorios servibles que hoy no tienen fila |
+| T7 | **CUMPLIDA** | `docs/matriz-plataforma.md:62-71` (ZIM `:65`, `libzim` `:101-117`, TTS `:66`, ffmpeg `:67`, yt-dlp `:68`) | — |
+| T8 | **PARCIAL** | Linux registrado en `docs/sprint2/*.log`; Windows sólo bajo Wine (`docs/matriz-plataforma.md:24-25,65`), y la VM es RDP sin WinRM (`docs/sprint2/ESTADO-2026-11-26.md:71`) | Arranque **nativo** en Windows con evidencia registrada |
+| T9 | **CUMPLIDA** | `9c08fcb`; `docker/windows/{Dockerfile.win,README.md,compose.yaml}` rastreados | — |
+| T10 | **CUMPLIDA** | `seeds/008_diccionario_unicos.sql` registrado en `src/db.rs:332`, con pruebas en `src/db.rs:2910,2960` | La pérdida semántica de `L10` (tres acepciones wayuu) sigue **sin resolver**: el índice de tres columnas no distingue definiciones distintas |
+
+**Lectura del conjunto:** de las diez tareas —la feature habla de siete bloqueantes, pero el plan los
+desglosó en diez—, seis están cumplidas, dos son parciales por decisión (T2 por empaquetado, T8 por falta
+de Windows nativo) y **dos están abiertas con efecto visible en el producto** (T5: el visor de cursos
+apunta a una ruta que no existe; T6: 16 módulos sembrados no resuelven a ningún directorio).
+
+---
 
 ## Log
 
@@ -201,3 +226,26 @@ esquemas `005`/`006` dentro de `seeds/` (el defecto central de D-04), decisión 
 **después** de confirmar las semillas, prevalidación de puerto y de secreto antes de tocar SQLite
 (filas 1, 2, 5 y 6 de la matriz), y las pruebas de aceptación 1 y 4 (base inexistente tras
 contraseña inválida; reanudación tras interrupción sin duplicar). Nada de eso se aborda acá.
+
+**L11 — Reconciliación del estado real (2026-12-06).** La tabla de tareas llevaba `—` en el commit de
+T1–T8 cuando T1, T3, T4 y T7 ya estaban en la rama. Se completó con los commits reales (`859ae2b` para
+T1, `5dc9087` para T3 y T4, `82bfd27` para T7) y se agregó la sección «Estado verificado» con evidencia
+`ruta:línea` por tarea. El balance de los siete bloqueantes de la feature: **seis cumplidos o parciales
+por decisión** (T2 por empaquetado, T8 por falta de Windows nativo) y **dos abiertos con efecto visible
+en el producto**:
+
+1. **T5** — el visor de cursos pide `/api/cursos/{id}/archivo` (cinco llamadas en
+   `static/js/curso-viewer.js:97,205,231,244,350`) y esa ruta **no existe**: hoy es 404. Además las
+   semillas declaran la ubicación en otro formato (`/contenido/*.pdf`, `seeds/001_cursos.sql:9,16,23,30,37`),
+   así que antes de implementar hay que decidir cuál es el contrato correcto.
+2. **T6** — 16 de las 37 filas de `seeds/002_modulos.sql` apuntan a directorios que no existen
+   (`modulo-vocales`, `modulo-mili`, `modulo-lagarto`, `modulo-pintor`, `modulo-rana`,
+   `modulo-raton-perez`, `modulo-caracol`, `modulo-mirringa`, `modulo-conteo-wayuu`,
+   `modulo-cangrejitos`, `modulo-geometria`, `modulo-sumas-semillas`, `modulo-formas-entorno`,
+   `modulo-patrones-wayuu`, `modulo-medidas`, `modulo1-agua`), y hay ~34 directorios servibles sin fila.
+   El catálogo de módulos que ve el alumno no coincide con lo que el servidor puede servir.
+
+También queda anotado, por honestidad del inventario: el arreglo de T10 conserva el `id` mínimo y por
+eso borró tres acepciones wayuu legítimas (`mochila`, `atüjaa`, `a'yatawaa`, ver `L10`); la alternativa
+que las preserva —índice único de cuatro columnas— sigue **propuesta y no aplicada**, y requiere
+decisión humana porque cambia la identidad de fila fijada en `L6`.

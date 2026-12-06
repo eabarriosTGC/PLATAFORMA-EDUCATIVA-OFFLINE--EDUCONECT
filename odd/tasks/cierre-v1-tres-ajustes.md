@@ -28,6 +28,8 @@
 | T2 | S2 | Pestaña «Resultados» en `static/profesor.html`: selector de cuestionario + tabla de participantes, reutilizando `peticionPanel`, `mostrarLoading/Error/Contenido` y `renderProgressBar` | inline | `02d2b64` | **CUMPLIDA en código** — `static/profesor.html:519` pestaña, `:627`, `:1385` `cargarResultados`, `:1418` `participantes`. **Falta la validación en navegador** (L5) |
 | T3 | S3 | `for_test` e `ip_de_prueba` pasan a `#[cfg(test)]`; los seis módulos con las 54 pruebas pierden el `not(feature = "zim")`; `ZimLibrary::vacia()` bajo `cfg(test)` alimenta el campo `zim` en Full. `http_degradacion` (3 pruebas del 503 sin ZIM) sigue gated | inline | `72224e6` | **CUMPLIDA en código**, pero **destapó un error de tipos en Full** (L5) |
 | T4 | S5 | Carrera en la pestaña Resultados: `cargarParticipantes` no descarta respuestas viejas, así que cambiar de cuestionario con una petición en vuelo deja la tabla con los datos del anterior. Token de petición en el `.then` y en el `.catch`, más una prueba e2e que retrasa la primera respuesta y exige que la tabla muestre el segundo cuestionario | inline | `5609353` | **CUMPLIDA** — ver `L6` |
+| T5 | S5 | Validación con **login real** de la suite e2e: servidor con datos reales y `E2E_ADMIN_PASSWORD`, midiendo qué spec pasa y qué necesita cada una. Es el insumo para decidir qué corre en CI | inline | — | **CUMPLIDA** — 107/107; ver `L7` |
+| T6 | S5 | Llevar e2e a CI: job con binario release, servidor real y secretos efímeros, más un script reproducible que arme el `APP_ROOT` que la suite necesita. `module-catalog` (6,4 min, 79 % del tiempo) queda fuera del PR y corre por schedule | `tests/e2e/arrancar-servidor.sh`, `.github/workflows/ci.yml` | `4075b09` | **CUMPLIDA** — ver `L8` |
 
 ---
 
@@ -154,6 +156,89 @@ sirviendo la copia embebida y el arreglo parece no hacer nada.
 **Lo que sigue pendiente de S5:** la validación en navegador con el flujo real (login de docente y datos
 reales del servidor, `E2E_ADMIN_PASSWORD`). Lo cubierto acá es el comportamiento del panel frente a
 respuestas fuera de orden, no el flujo completo contra la base.
+
+**L7 — T5: la suite e2e contra un servidor real, medida (2026-12-06).**
+
+Verificación independiente sobre el binario real, `DATA_DIR` nuevo y `E2E_ADMIN_PASSWORD` igual a
+`ADMIN_INITIAL_PASSWORD`. Resultado: **107 tests, 107 pasados, 0 fallados** en ≈8 min. Sin la variable,
+`professor-panel` deja 1 skipped (el login real) y el resto pasa igual.
+
+| Grupo | Tests | Tiempo | Qué necesita |
+|---|---|---|---|
+| `network` | 4 | 1,3 s | estáticos + `/api/network` |
+| `teacher-quizzes` | 4 | 1,7 s | token falso + interceptación, 401 real |
+| `resultados-por-cuestionario` | 3 | 4,0 s | token falso + interceptación; sin datos del servidor |
+| `professor-panel` | 3 | 4,1 s | `E2E_ADMIN_PASSWORD` para el login real del admin |
+| `phet-navigation` | 2 | 8,7 s | estáticos |
+| 10 × `*-3d` | 30 | 61,4 s | estáticos; afirman `external_requests == 0` |
+| `module-catalog` | 61 | 380,3 s | catálogo completo de `/api/modulos` |
+
+**Veredicto de S5: cumplido.** Además de la suite, el probe con backend real cubrió el flujo entero:
+admin crea docente (con aviso de clave temporal), docente crea y publica dos quizzes, alumno se
+auto-registra y entrega al 100 %, y en el navegador el login real de docente muestra A con su fila
+(`1 participante`), B como `Nadie respondió este cuestionario todavía.` (`0 participantes`) y vuelta a A
+con los datos correctos, `errores_js: []`. Con la respuesta real de A retrasada y B elegido con esa
+petición en vuelo, la tabla final quedó en B: **la respuesta vieja no pisa la nueva, contra la base**.
+
+**Gotcha que costó tres falsos positivos:** `APP_ROOT` debe contener **a la vez** `static/`, `modulos/` y
+`frontend/`. En el repositorio viven en `edu-conect-rural-server/static` y
+`edu-conect-rural-dashboard/modulos`, separados. Con un `APP_ROOT` incompleto, `/app/` y `/profesor/`
+responden 200 (su HTML va embebido por `include_str!`) pero sus `<script>` dan `ERR_ABORTED`, y los tests
+fallan como si fueran defectos del producto. En la imagen Docker el layout plano existe (`/app`); en el
+checkout no. Por eso T6 arma ese layout con enlaces simbólicos en un directorio de trabajo.
+
+**Hallazgo menor:** `POST /admin/usuarios/` con barra final responde **405**; la ruta viva es
+`/admin/usuarios`. Y el selector de Resultados ordena el cuestionario **más nuevo primero**, dato que
+cualquier semilla de prueba tiene que respetar.
+
+**L8 — T6: e2e entra al pipeline (2026-12-06).**
+
+Cierra el límite que `L6` había declarado («el pin no es automático»).
+
+**`tests/e2e/arrancar-servidor.sh`** hace reproducible el montaje que costó tres falsos positivos: arma
+`approot/{static,modulos,frontend}` con enlaces simbólicos (el `frontend` sólo si existe
+`dashboard/out`), `DATA_DIR` vacío, secretos con `openssl rand` salvo que el llamante los pase, puerto
+libre entre 8080-8099 o el `LISTEN_ADDR` pedido, espera `/health` con plazo y verifica **además**
+`/api/modulos` — así un layout incompleto no pasa por bueno aunque el HTML embebido responda 200.
+Contrato de salida: `0` escuchando, `1` fallo con diagnóstico y `tail` del log, `2` no verificable. Nunca
+`0` sin `/health`. `set -euo pipefail` y `trap` que mata el servidor si el script aborta.
+
+**Pipeline:**
+
+| Job | Cuándo | Qué corre |
+|---|---|---|
+| `e2e` | PR y push | 46 tests: `network`, `teacher-quizzes`, `resultados-por-cuestionario`, `professor-panel`, `phet-navigation` y los 10 `*-3d` |
+| `e2e-catalogo` | `schedule` semanal y `workflow_dispatch` | `module-catalog` completo (61 tests, 6,4 min, 79 % del tiempo de la suite) |
+
+Ninguna clave escrita en el YAML: el script las genera. El cache de cargo usa la misma clave que el job
+`test` perfil default, y los dos jobs nuevos no declaran `env:` de job (el error `runner.*` en `env:` de
+job ya dejó este workflow sin jobs una vez).
+
+**Verificación observada:**
+
+| Comprobación | Resultado |
+|---|---|
+| Binario inexistente | exit **2**, «NO VERIFICABLE», `env.sh` **no** escrito |
+| `/bin/false` como binario | exit **1**, estado del proceso y `tail` del log |
+| Binario real | exit **0**, `/health` 200 a los 18 s, `env.sh` con dos variables |
+| `LISTEN_ADDR` propio | exit 0, `E2E_BASE_URL` con ese puerto |
+| Ejecución desde `/tmp` | exit 0: la raíz sale del script, no del CWD |
+| Subconjunto rápido | **46/46** en 1,4 min; `--list` confirma «46 tests in 15 files» |
+| YAML | parsea; 17 bloques `run:` pasan `bash -n`; sin secretos literales |
+
+**Lo que queda sin verificar y sólo puede decirlo el runner:** el esquema completo del workflow (inputs de
+las acciones, semántica de `if:`, expresiones), que el cache de cargo efectivamente enganche, `npm ci`,
+`playwright install --with-deps chromium`, la subida del artefacto y que el servidor sobreviva entre
+pasos. La primera corrida real de CI es la prueba; si algo falla ahí, falla ruidoso.
+
+**Anomalía no reproducida, declarada:** una corrida del script desde `/tmp` se quedó en «Migraciones
+ejecutadas» y agotó el plazo (exit 1, diagnóstico completo, nunca 0). Tres corridas posteriores
+arrancaron en 18-20 s. No hay mecanismo visible en el código —la resolución de rutas no depende del CWD—
+pero si reaparece en CI, `E2E_PLAZO` la agranda y la salida dice exactamente dónde se colgó.
+
+**Deuda declarada:** el script no tiene control negativo durable versionado
+(`tests/e2e/autoprueba-arrancar-servidor.sh`, como los `tests/docker/autoprueba-*.sh`). Sus tres salidas se
+probaron a mano. Es la unidad siguiente si se quiere el mismo rigor que las sondas de Docker.
 
 **Cobertura de la prueba — límite declarado:** el CI **no ejecuta la suite e2e**. `ci.yml` no tiene
 `node`, `npm` ni Playwright: corre `cargo` y los jobs de Docker, y nada más. La prueba de esta unidad, y

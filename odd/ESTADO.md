@@ -10,7 +10,7 @@ encabezados y tablas desactualizados; se reconciliaron todos y cada uno registra
 |---|---|---|
 | `tasks/usuarios-roles-y-alta.md` | **CERRADA** — 225/225 (73 lib + 136 bin + 13 arranque + 3 integración) | Fuera de la unidad: revisión de los tres que exige `S3` sobre `src/models.rs` y migraciones; cierre formal de los tres tramos sin aprobación nativa (`L12`) |
 | `tasks/ajustes-post-revision.md` | **CERRADA** — A1–A7 en el código y verificados | Parte 4: `progreso` con texto libre, admin sin nombre en la auditoría, `propietario` históricos |
-| `tasks/cierre-v1-tres-ajustes.md` | **T1–T4 CUMPLIDAS** — CI verde en `default`, `con-zim` y `docker` | Validación en navegador con login real de docente y datos del servidor (`E2E_ADMIN_PASSWORD`) |
+| `tasks/cierre-v1-tres-ajustes.md` | **T1–T6 CUMPLIDAS** — CI verde en `default`, `con-zim` y `docker`; e2e entra al pipeline | Primera corrida real de los jobs `e2e` y `e2e-catalogo` en el runner (el YAML no se puede ejecutar acá) |
 | `tasks/fase0-estabilizacion.md` | **PARCIAL** — 6 cumplidas, 2 parciales, 2 abiertas | T5 y T6 abiertas; T2 y T8 parciales |
 | `tasks/d05-perfiles-docker.md` | **PARCIAL** — D-05a, D-05b y D-05c entregadas | T4, T5 y T6 (contrato de capacidades sin implementar) |
 
@@ -52,7 +52,9 @@ resultados reales— no se corrió (`E2E_ADMIN_PASSWORD`).
 
 ### Cobertura que no se ejecuta sola
 
-8. **El CI no corre la suite e2e.** `ci.yml` no tiene `node` ni Playwright: corre `cargo` y los jobs de
-   Docker. Las 18 specs de `tests/e2e/` —incluida la que pinea la carrera de «Resultados»— sólo corren a
-   mano. El defecto está corregido, pero el pin **no es automático**. Llevar e2e a CI es un cambio de
-   pipeline y va como decisión aparte.
+8. **El catálogo de módulos corre sólo por semana.** `module-catalog` son 61 de los 107 tests e2e y
+   6,4 min: el 79 % del tiempo de la suite. Corre por `schedule` (lunes 06:00 UTC) y por
+   `workflow_dispatch`, no en cada PR. Los otros 46 tests sí corren en PR y push.
+9. **El arranque del servidor para e2e no tiene control negativo versionado.** Sus tres salidas (0/1/2)
+   se probaron a mano, pero no hay `tests/e2e/autoprueba-arrancar-servidor.sh` como los
+   `tests/docker/autoprueba-*.sh`. Una sonda sin control negativo no deja probado que pueda fallar.

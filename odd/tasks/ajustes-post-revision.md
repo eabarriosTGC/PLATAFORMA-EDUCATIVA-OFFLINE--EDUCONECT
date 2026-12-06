@@ -1,7 +1,26 @@
 # Ajustes post-revisión de la PR
 
 **Origen:** observaciones del revisor de la PR sobre `feat/dev2-profesor-alumno` (24 commits, `a7004f3`).
-**Estado:** diagnóstico verificado contra el código. Nada de esto está implementado todavía.
+**Estado (2026-12-06):** **cerrado.** Los siete ajustes están en el código y verificados uno por uno (tabla siguiente). Lo que sigue abierto no es de este documento: son las tres exclusiones de la Parte 4 y dos verificaciones que necesitan un entorno ausente en esta máquina.
+
+---
+
+## Estado por ajuste (verificado contra el código, 2026-12-06)
+
+| Ajuste | Estado | Evidencia | Commit |
+|---|---|---|---|
+| A1 — `cargo fmt` | **CUMPLIDA** | `cargo fmt` sobre el árbol no produce diff: el formato está al día en todo el crate | `194ef1f` |
+| A2 — Clippy en `guardar_intento` | **CUMPLIDA** | `struct NuevoIntento<'a>` en `src/db.rs:49`; `guardar_intento(&self, nuevo: &NuevoIntento<'_>)` en `src/db.rs:1316` | `194ef1f`, `7627b71` |
+| A3 + A5 — autorización de una pieza | **CUMPLIDA** | cuenta releída por petición: `src/auth.rs:185-194` (`estado` → 403 en `:188-189`, versión en `:194`); matriz `Ambito` `src/auth.rs:295` (`CuentaPropia, PerfilDocente, BancoDeQuizzes, Administracion, ResponderActividad`), `permite()` `:326-341`, aplicada por `AmbitoLayer` en `src/main.rs:476,492,513,533,627` | `7e963f2` |
+| A4 — invalidar sesiones | **CUMPLIDA** | `credencial_version` en `migrations/006_usuarios.sql:51`; `ALTER` con guard `src/db.rs:315-317`; incremento `src/db.rs:764`; comparación `src/auth.rs:194`; claim `src/main.rs:1963` | `2a72369` |
+| A6 — colisión `admin` | **CUMPLIDA** | `USUARIOS_RESERVADOS = ["admin","administrador","root","system"]` en `src/db.rs:2066`; guard de herencia `src/main.rs:1477-1478`, con test en `src/main.rs:5666` | `6b42c43` |
+| A7.1 — marca de emergencia | **CUMPLIDA según `L1`** | No hay guard que bloquee escrituras: la marca es informativa y sólo alimenta el aviso. Es la decisión registrada, no un olvido | `3ad83a8` |
+| A7.2 — aviso en el panel | **CUMPLIDA** | `static/profesor.html:508` aviso, `:782`, `:1703-1717` (`debe_cambiar_password`) | `3ad83a8` |
+| A7.3 — límite de auto-registro | **CUMPLIDA** | `MAX_REGISTROS_POR_IP = 20` y `VENTANA_LIMITE_SEGS = 60` (`src/main.rs:164,146`); limitador en `src/main.rs:410-413` | `27acb05` |
+
+### Por qué este documento no tiene `## Specs`
+
+Los requisitos de esta unidad **no son pedido del humano**: son las siete observaciones del revisor de la PR, citadas textualmente en la Parte 1 con su evidencia. La única decisión humana es `L1` (A7.1), y está registrada en el Log. Inventar aquí una sección `Specs` con `S#` propios sería reescribir el origen de la unidad.
 
 ---
 
@@ -111,3 +130,20 @@ Dos capas, porque una sola no alcanza:
 ## Log
 
 **L1.** Decisión del humano sobre A7.1, entre tres opciones (candado total, candado sólo sobre la entrega de quizzes, sólo aviso): «Solo avisar, sin bloquear». Se implementa el aviso en el panel del docente y el límite de registro; el bloqueo del servidor por marca de emergencia **no** se implementa.
+
+**L2 — Reconciliación del estado real (2026-12-06).** El encabezado de este documento afirmaba
+«nada de esto está implementado todavía» cuando los siete ajustes ya estaban en la rama. Verificado
+ruta por ruta contra el código; el resultado es la tabla «Estado por ajuste» de arriba. Los commits se
+confirman en la historia de `feat/dev2-profesor-alumno`: `194ef1f` (A1+A2), `7627b71` (A2, hallazgos
+preexistentes de Clippy), `7e963f2` (A3+A5), `2a72369` (A4), `6b42c43` (A6), `3ad83a8` (A7.2) y
+`27acb05` (A7.3).
+
+El único punto que sigue sin verificación ejecutable acá es que `cargo clippy --all-targets -- -D
+warnings` esté limpio en la pata Full: `libzim`, `libxapian` y `libicu` no están instalados en esta
+máquina (`pkg-config --exists libzim` falla). Esa pata la mide el job `con-zim` del CI.
+
+**L3 — Lo que queda abierto y no es de este documento.** Las tres exclusiones de la Parte 4 siguen
+vigentes sin cambios: `progreso` con texto libre, admin sin nombre en la auditoría y `propietario`
+históricos sin migrar. El primer punto es el único con consecuencia de seguridad conocida: `POST
+/api/progreso` y `GET /api/progreso/{usuario}` continúan fuera de las capas de sesión (`src/main.rs:548-549`),
+así que la identidad del alumno se puede suplantar al leer o escribir progreso.

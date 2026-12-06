@@ -167,6 +167,27 @@ como deuda real, aunque no eran la causa, que cada test siembra el catálogo com
 | T18 | Límite de login en dos ejes: por cuenta (5/min) y por dispositivo (techo alto), sin tocar `/admin/login` | S16 | inline | sí |
 | T17 | Modo de intentos por quiz (uno solo o ilimitado) + interruptor de mostrar respuestas al terminar | S17-S18 | inline | sí |
 
+### Tareas cerradas que no tienen fila propia
+
+Reconciliación del 2026-12-06: la tabla de arriba sólo lista T1–T9, T15–T18. Estas tareas existen en el
+Log y están cerradas, pero nunca se les dio fila. No se les inventa descripción: se enlaza la entrada
+que las cierra.
+
+| ID | Estado | Dónde se cierra |
+|---|---|---|
+| T10, T11 | Cerradas | Verificación de las unidades de identidad y alta; `L13`/`L15` miden su tiempo de ejecución |
+| T12 | **CUMPLIDA** | `L18`: README del servidor con rutas de cuentas y profesor, y nota fechada en `docs/contratos-integracion.md` |
+| T13 | **CUMPLIDA** | `L18`: rutas de Windows (`Path::new` enraizado sin unidad) resueltas con `PathBuf::join` sobre raíces absolutas |
+| T19 | **CUMPLIDA** | `L16`: tope de intentos evaluado dentro de la transacción `BEGIN IMMEDIATE` de `guardar_intento` |
+| T20 | **CUMPLIDA** | `L18`: fragilidad de `arranque_sin_config` diagnosticada como inanición de arranque y acotada |
+
+**Estado del documento:** cerrado. Al cierre de la unidad la suite quedó en **225/225** con el árbol quieto
+(73 lib + 136 bin + 13 arranque + 3 integración), según `L18`. **Medición del 2026-12-06:** la misma suite
+corre **251/251** (78 lib + 157 bin + 13 arranque + 3 integración), exit 0 — la diferencia son las pruebas
+que agregaron `ajustes-post-revision` y esta misma unidad de cierre, que nunca se reflejó en la cifra.
+Lo que sigue pendiente no es de esta unidad: la revisión de los tres que exige `S3` sobre `src/models.rs`
+y las migraciones, y el cierre formal de los tres tramos que quedaron sin aprobación nativa (`L12`).
+
 ---
 
 ## Log

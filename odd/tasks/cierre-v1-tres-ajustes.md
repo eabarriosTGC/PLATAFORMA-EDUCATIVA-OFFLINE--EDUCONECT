@@ -19,12 +19,12 @@
 
 ## Tasks
 
-| ID | Spec | Tarea | Ruta | Commit |
-|---|---|---|---|---|
-| — | — | Plan de los tres ajustes | — | `069956e` |
-| T1 | S1 | Marcar como temporal la clave que pone un tercero al crear la cuenta: `crear_usuario_con_clave_de_tercero` en `src/db.rs`, usado por `admin_crear_docente` y `profesor_crear_estudiante`; el auto-registro sigue con `crear_usuario`. Dos tests RED/GREEN (db y HTTP) | inline | `537e663` |
-| T2 | S2 | Pestaña «Resultados» en `static/profesor.html`: selector de cuestionario + tabla de participantes, reutilizando `peticionPanel`, `mostrarLoading/Error/Contenido` y `renderProgressBar` | inline | `02d2b64` |
-| T3 | S3 | `for_test` e `ip_de_prueba` pasan a `#[cfg(test)]`; los seis módulos con las 54 pruebas pierden el `not(feature = "zim")`; `ZimLibrary::vacia()` bajo `cfg(test)` alimenta el campo `zim` en Full. `http_degradacion` (3 pruebas del 503 sin ZIM) sigue gated | inline | `72224e6` |
+| ID | Spec | Tarea | Ruta | Commit | Estado |
+|---|---|---|---|---|---|
+| — | — | Plan de los tres ajustes | — | `069956e` | hecho |
+| T1 | S1 | Marcar como temporal la clave que pone un tercero al crear la cuenta: `crear_usuario_con_clave_de_tercero` en `src/db.rs`, usado por `admin_crear_docente` y `profesor_crear_estudiante`; el auto-registro sigue con `crear_usuario`. Dos tests RED/GREEN (db y HTTP) | inline | `537e663` | **CUMPLIDA** — `src/db.rs:800`; usado en `src/main.rs:1994` y `:2046`. Validada por el compañero (L5) |
+| T2 | S2 | Pestaña «Resultados» en `static/profesor.html`: selector de cuestionario + tabla de participantes, reutilizando `peticionPanel`, `mostrarLoading/Error/Contenido` y `renderProgressBar` | inline | `02d2b64` | **CUMPLIDA en código** — `static/profesor.html:519` pestaña, `:627`, `:1385` `cargarResultados`, `:1418` `participantes`. **Falta la validación en navegador** (L5) |
+| T3 | S3 | `for_test` e `ip_de_prueba` pasan a `#[cfg(test)]`; los seis módulos con las 54 pruebas pierden el `not(feature = "zim")`; `ZimLibrary::vacia()` bajo `cfg(test)` alimenta el campo `zim` en Full. `http_degradacion` (3 pruebas del 503 sin ZIM) sigue gated | inline | `72224e6` | **CUMPLIDA en código**, pero **destapó un error de tipos en Full** (L5) |
 
 ---
 
@@ -71,3 +71,44 @@
 - `cargo clippy --all-targets -- -D warnings` limpio y `cargo fmt --check` sin salida, con las tres unidades aplicadas.
 - Comprobación funcional contra el binario (14/14): alta del admin → el primer login avisa `debe_cambiar_password`; al elegir clave propia se apaga; quiz publicado; entrega de un alumno; `GET participantes` devuelve `total=1` con nombre, usuario, intentos y mejor porcentaje; `/profesor/` sirve las seis piezas de la pestaña.
 - **Pendiente**: la corrida `con-zim` del CI (Full) y la prueba de navegador de la pestaña; ninguna de las dos se puede ejecutar en este equipo.
+
+**L5 — Cierre de la primera versión: dos defectos y dos pendientes (2026-12-06).**
+
+Reporte del compañero sobre los cinco commits y los logs del CI, verificado contra el código:
+
+1. **Core pasó; Full falló al compilar las pruebas.** Causa exacta: `src/main.rs:2963` inicializaba
+   `SharedZim` con `std::sync::RwLock`, y `SharedZim` es `Arc<tokio::sync::RwLock<ZimLibrary>>`
+   (`src/zim_proxy.rs:9,53`). **Es consecuencia directa de T3**: al quitar el gate
+   `not(feature = "zim")` de los seis módulos, `for_test` se compiló en Full por primera vez y la línea
+   —que vive bajo `#[cfg(feature = "zim")]`— entró al build de tests. En Core no se compila nunca; en
+   Full, release y Clippy pasan porque no compilan las pruebas. **Corregido** con
+   `SharedZim::new(tokio::sync::RwLock::new(zim_proxy::ZimLibrary::vacia()))` y `cargo fmt`.
+   La línea de `ZimLibrary::vacia()` ya estaba bajo `cfg(test)` (`src/zim_proxy.rs:42-49`), así que el
+   arreglo no toca el binario de producción.
+2. **La regla de marca temporal por tercero (T1) queda validada** por el compañero: sin cambios.
+3. **T2 sigue pendiente de validación en navegador**, con dos comprobaciones nuevas:
+   - cambiar rápidamente de cuestionario **no debe mezclar resultados** (riesgo de carrera: una
+     respuesta vieja pisando a la nueva si no hay token de petición);
+   - la información debe refrescarse correctamente al cambiar de cuestionario.
+4. **El commit `6c95dfe` no se trae**: corresponde a las verificaciones de arquitectura y migraciones del
+   otro lado. No se cherry-pick.
+5. **No se agregan funcionalidades.** Se cierra la primera versión educativa.
+
+Verificación del punto 1, con RED y GREEN observados el 2026-12-06:
+
+- **Core:** `cargo fmt --check` limpio; `cargo check --all-targets` exit 0; suite completa
+  **251/251** (78 lib + 157 bin + 13 arranque + 3 integración).
+- **Full (RED):** con la línea vieja en una copia scratch, dentro de `rust:1.88-bookworm` con
+  `libzim-dev` 8.1.1: `error[E0308]: mismatched types` → `could not compile
+  edu-conect-rural-server (bin "edu-conect-rural-server" test)`, exit 101. El fallo es en el target
+  **test del binario**, que es exactamente lo que el compañero reportó.
+- **Full (GREEN):** con el arreglo, mismo contenedor y mismo comando
+  (`cargo check --features zim --all-targets`): exit 0.
+
+**Límite de entorno que hay que dejar escrito:** en Arch Linux **no se puede compilar Full** con
+paquetes oficiales. `extra/libzim` es 9.8.1 y `zim-rs 0.1.1` no compila contra libzim 9 (su `zim-sys`
+asume `Item::DirectAccessInfo`, eliminado en 9): falla en el build script de C++, antes de tocar una
+línea del proyecto. Tampoco hay `libzim8` en AUR. La vía con paridad es el contenedor bookworm
+(`libzim8` 8.1.1) o el target `full` del propio `Dockerfile`. Requisito adicional en este host: Docker
+no tiene red por bridge (`failed to add the host <=> sandbox pair interfaces`), hay que usar
+`--network=host`.

@@ -51,10 +51,11 @@ const PARTICIPANTES = {
 };
 
 /**
- * Deja constancia en la página de **cuándo el navegador terminó de leer el
- * cuerpo** de cada respuesta. Es la última señal observable antes de que el panel
- * pinte, así que esperarla (más un salto de task, sin tiempo) alcanza para mirar
- * el DOM ya actualizado. Sin esta señal habría que dormir «un ratito» a ojo.
+ * Deja constancia en la página de **cuándo el navegador terminó de intentar leer
+ * el cuerpo** de cada respuesta, se cumpla o falle la lectura. Es la última señal
+ * observable antes de que el panel pinte, así que esperarla (más un salto de
+ * task, sin tiempo) alcanza para mirar el DOM ya actualizado. Sin esta señal
+ * habría que dormir «un ratito» a ojo.
  */
 async function instrumentarLecturasDeCuerpo(page) {
   await page.addInitScript(() => {
@@ -67,7 +68,15 @@ async function instrumentarLecturasDeCuerpo(page) {
       const original = Response.prototype[metodo];
       Response.prototype[metodo] = function (...args) {
         const promesa = original.apply(this, args);
-        promesa.then(() => anotar(this.url), () => {});
+        // Se anota cuando la lectura TERMINA, se cumpla o falle: una respuesta de
+        // error (500 con text/plain) puede rechazar el parse de `json()` o hacer
+        // que el panel corte por `!response.ok` sin leer el cuerpo. Si sólo se
+        // anotara al cumplirse, la barrera de esas rutas esperaría hasta el
+        // timeout y el test colgaría en vez de ejercitar la guarda del `catch`.
+        promesa.then(
+          () => anotar(this.url),
+          () => anotar(this.url),
+        );
         return promesa;
       };
     });

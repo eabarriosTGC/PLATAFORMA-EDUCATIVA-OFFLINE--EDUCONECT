@@ -61,9 +61,17 @@ resultados reales— no se corrió (`E2E_ADMIN_PASSWORD`).
 
 ### Estado de la revisión nativa
 
-10. **`4075b09` y `1bca6c6` se publicaron sin revisión nativa**, por decisión explícita del humano
-    (`gentle-ai review mode disable --scope clone`; el global sigue `on`). La revisión estaba debida
-    (riesgo alto) y llegó a arrancar, pero no pudo ejecutar ningún revisor: falta la entrada
-    `review-risk` en el routing global de modelos. Lineage abierto y sin artefactos:
-    `review-7c474f1768a5c87c`. Desbloquearla exige asignar ese modelo y reiniciar Pi. Ver `L9` de
+10. **`4075b09` y `1bca6c6` se publicaron sin revisión nativa.** El bloqueo original fue
+    `reviewer-config-invalid` (faltaba el modelo de `review-risk`); en ese momento el humano desactivó RDD
+    en el clon para poder entregar. **RDD volvió a estar `on`** cuando se asignaron y materializaron los
+    modelos de revisor, y desde entonces hay dos revisiones aprobadas y con autoridad quemada:
+    `review-0538c74a8dc7d45c` sobre `5609353` y `review-79b570de13326071` sobre `17be16b`. `62b9c2b` fue
+    evaluado con `reviewDue: false` (instrumentación de test). Detalle en `L9` y `L11` de
     `tasks/cierre-v1-tres-ajustes.md`.
+11. **El target de rama entera se declara explícitamente NO revisado (2026-12-06).** El harness lo
+    vuelve a ofrecer con otro hash cada vez que entra un commit, porque lo calcula como diff acumulado
+    desde `28584049` (49 commits, ~16.500 líneas, 47 paths). No es un candidato de revisión: la
+    disciplina pide unidad de trabajo o slice de PR, y las dos últimas lo fueron. Lanzarlo por lente
+    terminaría casi con certeza en `lens_context_budget_exceeded`, que es terminal. El histórico anterior
+    a esos slices ya tuvo su propia revisión aprobada en su momento (`review-19a5d368bd3ffd6b`, ver
+    `L12` de `tasks/usuarios-roles-y-alta.md`). Decisión del humano: dejarlo declarado, sin invocar.

@@ -2960,7 +2960,7 @@ impl AppState {
             // vacía alcanza porque las pruebas de identidad, permisos y
             // evaluaciones no tocan /zim (S3).
             #[cfg(feature = "zim")]
-            zim: SharedZim::new(std::sync::RwLock::new(zim_proxy::ZimLibrary::vacia())),
+            zim: SharedZim::new(tokio::sync::RwLock::new(zim_proxy::ZimLibrary::vacia())),
             h264_encoder: "libx264",
             admin_login_limiter: std::sync::Arc::new(RateLimiter::new(5, 60)),
             login_limiter_cuenta: std::sync::Arc::new(RateLimiter::new(

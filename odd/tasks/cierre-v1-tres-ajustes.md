@@ -154,3 +154,10 @@ sirviendo la copia embebida y el arreglo parece no hacer nada.
 **Lo que sigue pendiente de S5:** la validación en navegador con el flujo real (login de docente y datos
 reales del servidor, `E2E_ADMIN_PASSWORD`). Lo cubierto acá es el comportamiento del panel frente a
 respuestas fuera de orden, no el flujo completo contra la base.
+
+**Cobertura de la prueba — límite declarado:** el CI **no ejecuta la suite e2e**. `ci.yml` no tiene
+`node`, `npm` ni Playwright: corre `cargo` y los jobs de Docker, y nada más. La prueba de esta unidad, y
+las otras diecisiete de `tests/e2e/`, sólo corren cuando alguien las corre a mano. Consecuencia honesta:
+el defecto está corregido y pineado, pero **el pin no es automático**; una regresión futura de esta carrera
+no la detecta el pipeline. Llevar `tests/e2e` a CI es un cambio de pipeline (item de riesgo 5) y va como
+decisión aparte, no colado en el cierre de v1.

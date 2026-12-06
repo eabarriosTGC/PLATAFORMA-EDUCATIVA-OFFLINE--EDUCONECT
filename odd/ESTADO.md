@@ -49,3 +49,10 @@ encabezados y tablas desactualizados; se reconciliaron todos y cada uno registra
 ya está cerrada y pineada con e2e, pero el flujo completo —login de docente contra la base y consulta de
 resultados reales— no se corrió (`E2E_ADMIN_PASSWORD`).
 7. **Arranque nativo en Windows** (T8 de `fase0`): sólo hay evidencia bajo Wine y la VM es RDP sin WinRM.
+
+### Cobertura que no se ejecuta sola
+
+8. **El CI no corre la suite e2e.** `ci.yml` no tiene `node` ni Playwright: corre `cargo` y los jobs de
+   Docker. Las 18 specs de `tests/e2e/` —incluida la que pinea la carrera de «Resultados»— sólo corren a
+   mano. El defecto está corregido, pero el pin **no es automático**. Llevar e2e a CI es un cambio de
+   pipeline y va como decisión aparte.

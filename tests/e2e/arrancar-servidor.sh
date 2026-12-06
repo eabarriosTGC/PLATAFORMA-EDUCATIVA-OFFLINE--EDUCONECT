@@ -21,6 +21,14 @@
 #      aflojando la validación del producto, se envía configuración válida.
 #   3. **`sleep` fijo.** No se espera un rato: se sondea `/health` con un plazo
 #      acotado y se corta antes si el proceso muere, con el log a la vista.
+#   4. **`env.sh` a medio escapar.** La contraseña que pasa el llamante se
+#      escribe en `env.sh` con comillas simples correctas (`'` → `'\''`), así
+#      que una clave válida con apóstrofos ni rompe el `source` del paso
+#      siguiente ni ejecuta fragmentos (T7, R3-003/R4-001).
+#   5. **`trap` sin techo.** Si este script falla después de arrancar, el
+#      apagado es SIGTERM y, si el servidor no muere en un plazo corto, SIGKILL:
+#      el script termina siempre y un servidor que ignora SIGTERM no lo cuelga
+#      (T7, R3-002).
 #
 # No inventa un puerto fijo: un 8080 ocupado por otro servicio respondería
 # `/health` 200 y daría un falso verde, así que el puerto se elige libre. Para
@@ -46,6 +54,8 @@
 #   LISTEN_ADDR             dirección de escucha IPv4 (por defecto 127.0.0.1:<libre>).
 #   E2E_PLAZO               plazo en segundos para /health (por defecto 180: el
 #                           binario en debug tarda ~20 s, en release menos).
+#   E2E_APAGADO_PLAZO       segundos que se le dan al SIGTERM antes de mandar
+#                           SIGKILL al apagar por fallo (por defecto 5).
 #
 # Archivos que deja en <directorio-de-trabajo>:
 #   approot/{static,modulos,frontend}   layout que el servidor espera
@@ -65,6 +75,7 @@ set -euo pipefail
 BINARIO="${1:-}"
 TRABAJO="${2:-}"
 PLAZO="${E2E_PLAZO:-180}"
+APAGADO_PLAZO="${E2E_APAGADO_PLAZO:-5}"
 
 # ── La raíz del repositorio se deriva del script, nunca del CWD ─────
 DIR_SCRIPT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -81,14 +92,45 @@ no_verificable() {
 
 PID_SERVIDOR=""
 
+# `kill -0` responde 0 también para un hijo ya terminado y sin recolectar
+# (zombi, estado Z): para este script ya murió. Sin `ps` disponible se asume
+# vivo, que sólo cuesta el plazo y termina igual en SIGKILL.
+sigue_vivo() {
+    local pid="$1" estado
+    kill -0 "$pid" 2>/dev/null || return 1
+    estado="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
+    [[ "$estado" != Z* ]]
+}
+
+# Espeja el apagado acotado del workflow: SIGTERM, plazo corto y SIGKILL. Un
+# `wait` sin techo detrás de un SIGTERM que el servidor ignora cuelga el script
+# —y con él el paso de limpieza del workflow, que nunca llegaría a correr—.
+# Después de SIGKILL el `wait` sólo recolecta: no se puede colgar.
+apagar_servidor() {
+    local pid="$1" limite
+    if sigue_vivo "$pid"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        limite=$((SECONDS + APAGADO_PLAZO))
+        while (( SECONDS < limite )); do
+            sigue_vivo "$pid" || break
+            sleep 0.2
+        done
+        if sigue_vivo "$pid"; then
+            echo "── El servidor (pid $pid) no terminó con SIGTERM en ${APAGADO_PLAZO}s: SIGKILL ──" >&2
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+    wait "$pid" 2>/dev/null || true
+    return 0
+}
+
 # Si el script falla DESPUÉS de arrancar, el servidor no queda huérfano.
 # Con éxito no se toca: el llamante lo apaga por `server.pid`.
 limpiar() {
     local codigo=$?
-    if (( codigo != 0 )) && [[ -n "$PID_SERVIDOR" ]] && kill -0 "$PID_SERVIDOR" 2>/dev/null; then
+    if (( codigo != 0 )) && [[ -n "$PID_SERVIDOR" ]]; then
         echo "── Apagando el servidor arrancado por este script (pid $PID_SERVIDOR) ──" >&2
-        kill "$PID_SERVIDOR" 2>/dev/null || true
-        wait "$PID_SERVIDOR" 2>/dev/null || true
+        apagar_servidor "$PID_SERVIDOR"
     fi
 }
 trap limpiar EXIT
@@ -248,13 +290,25 @@ fi
 
 # ── Contrato para el llamante ────────────────────────────────────
 ENV_FILE="$TRABAJO/env.sh"
+
+# Comillas seguras para `source`. El valor va entre comillas simples y cada
+# apóstrofo se escribe con la secuencia POSIX '\'' (cerrar, apóstrofo escapado,
+# abrir): así una contraseña con `'` ni rompe el archivo ni ejecuta fragmentos
+# en el paso siguiente del workflow. Se escapa en vez de rechazar porque la
+# política del producto sólo pide longitud (src/config.rs:30) y una clave con
+# apóstrofos es legítima; rechazarla sería una restricción nueva del lanzador.
+cita_env() {
+    local escapado="${1//\'/\'\\\'\'}"
+    printf "'%s'" "$escapado"
+}
+
 umask 077
-cat > "$ENV_FILE" <<EOF
-# Generado por tests/e2e/arrancar-servidor.sh — efímero, no versionar.
-# Cargar con: source <este archivo>
-export E2E_BASE_URL='$BASE_URL'
-export E2E_ADMIN_PASSWORD='$ADMIN_INITIAL_PASSWORD'
-EOF
+{
+    echo "# Generado por tests/e2e/arrancar-servidor.sh — efímero, no versionar."
+    echo "# Cargar con: source <este archivo>"
+    echo "export E2E_BASE_URL=$(cita_env "$BASE_URL")"
+    echo "export E2E_ADMIN_PASSWORD=$(cita_env "$ADMIN_INITIAL_PASSWORD")"
+} > "$ENV_FILE"
 chmod 600 -- "$ENV_FILE"
 
 echo "RESULTADO: OK — servidor escuchando en $BASE_URL (pid $PID_SERVIDOR)."

@@ -47,7 +47,7 @@ async fn health() -> Json<Health> {
     Json(Health {
         status: "ok",
         reader: if cfg!(feature = "zim") {
-            "metadata_only"
+            "article_json"
         } else {
             "not_implemented"
         },
@@ -67,7 +67,9 @@ fn app(root: PathBuf) -> Router {
         .route("/health", get(health))
         .route("/api/library", get(library));
     #[cfg(feature = "zim")]
-    let router = router.route("/api/library/{name}/metadata", get(reader::metadata));
+    let router = router
+        .route("/api/library/{name}/metadata", get(reader::metadata))
+        .route("/api/library/{name}/article", get(reader::article));
     router.with_state(Arc::new(root))
 }
 
@@ -121,7 +123,7 @@ mod tests {
         assert_eq!(
             json["reader"],
             if cfg!(feature = "zim") {
-                "metadata_only"
+                "article_json"
             } else {
                 "not_implemented"
             }

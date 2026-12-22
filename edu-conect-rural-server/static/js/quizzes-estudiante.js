@@ -211,7 +211,7 @@
         // preguntas. Ahí no se toca el último intento local ni se presenta el
         // resultado como evidencia guardada, porque no lo es.
         var persistido = resultado.persistido === true;
-        if (persistido) cargarHistorial(false);
+        if (persistido) { cargarHistorial(false); actualizarInicio(); }
         var motivo = typeof resultado.motivo === 'string' ? resultado.motivo : '';
         // S18: si el docente no habilitó «mostrar respuestas correctas», el
         // servidor manda `detalle` vacío. Entonces se muestra el puntaje y la
@@ -315,12 +315,58 @@
     document.getElementById('quiz-historial-recargar').onclick = function() { cargarHistorial(false); };
   }
 
+  var inicioEstado = document.getElementById('mi-aprendizaje-estado');
+  var inicioUltimo = document.getElementById('mi-aprendizaje-ultimo');
+  var inicioEntrar = document.getElementById('mi-aprendizaje-entrar');
+  var inicioHistorial = document.getElementById('mi-aprendizaje-historial');
+  var inicioSolicitud = 0;
+  function actualizarInicio() {
+    if (!inicioEstado) return;
+    var solicitud = ++inicioSolicitud;
+    inicioUltimo.hidden = true;
+    ['titulo', 'resultado', 'fecha'].forEach(function(campo) {
+      document.getElementById('mi-aprendizaje-' + campo).textContent = '';
+    });
+    var token = typeof tokenEstudiante === 'function' ? tokenEstudiante() : '';
+    inicioEntrar.hidden = !!token;
+    inicioHistorial.hidden = !token;
+    if (!token) {
+      inicioEstado.textContent = 'Entra con tu cuenta para consultar tu actividad académica.';
+      return;
+    }
+    inicioEstado.textContent = 'Consultando tu última evaluación…';
+    api('/api/usuarios/me/intentos', { headers: cabecerasSesion(), cache: 'no-store' }).then(function(data) {
+      if (solicitud !== inicioSolicitud || token !== tokenEstudiante()) return;
+      if (!Array.isArray(data.intentos)) throw new Error('Historial inválido');
+      var ultimo = data.intentos[0];
+      if (!ultimo) {
+        inicioEstado.textContent = 'Todavía no tienes evaluaciones registradas. Explora los cuestionarios disponibles.';
+        return;
+      }
+      inicioEstado.textContent = 'Última evaluación registrada';
+      document.getElementById('mi-aprendizaje-titulo').textContent = ultimo.titulo;
+      document.getElementById('mi-aprendizaje-resultado').textContent = ultimo.porcentaje + '% · ' + ultimo.correctas + ' de ' + ultimo.total + ' correctas';
+      document.getElementById('mi-aprendizaje-fecha').textContent = ultimo.enviado_en;
+      inicioUltimo.hidden = false;
+    }).catch(function() {
+      if (solicitud !== inicioSolicitud || token !== tokenEstudiante()) return;
+      inicioEstado.textContent = 'No se pudo consultar tu actividad. Puedes seguir explorando los recursos.';
+    });
+  }
+  if (inicioEntrar) inicioEntrar.onclick = function() { pedirLogin('Entra para consultar tu aprendizaje.'); };
+  if (inicioHistorial) inicioHistorial.onclick = function() {
+    setView('cuestionarios');
+    mostrarCatalogo();
+    if (historial) historial.open = true;
+  };
+
   var sesionObservada = typeof tokenEstudiante === 'function' ? tokenEstudiante() : '';
   if (typeof onStateChange === 'function') {
     onStateChange(function () {
       var actual = typeof tokenEstudiante === 'function' ? tokenEstudiante() : '';
       if (actual !== sesionObservada) {
         sesionObservada = actual;
+        actualizarInicio();
         limpiarHistorial();
         if (historial) historial.open = false;
         player.innerHTML = '';
@@ -328,6 +374,7 @@
       }
     });
   }
+  actualizarInicio();
   mostrarCatalogo();
   if (location.hash === '#cuestionarios') setTimeout(function () { setView('cuestionarios'); }, 0);
   window.addEventListener('hashchange', function () { if (location.hash === '#cuestionarios') setView('cuestionarios'); });

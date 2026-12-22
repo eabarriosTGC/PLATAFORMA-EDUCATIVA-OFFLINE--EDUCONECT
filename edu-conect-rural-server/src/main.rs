@@ -481,6 +481,7 @@ fn app(state: AppState) -> Router {
     // abre a los tres roles. Una cuenta inactiva ya la rechaza `AuthLayer`
     // antes de llegar aquí.
     let perfil_con_sesion: Router<AppState> = Router::new()
+        .route("/api/usuarios/me/intentos", get(historial_estudiante))
         .route(
             "/api/usuarios/me",
             get(usuario_perfil).put(usuario_actualizar_perfil),
@@ -1360,6 +1361,33 @@ async fn quiz_estudiante_responder(
         persistido: true,
         motivo: None,
     }))
+}
+
+#[derive(Deserialize)]
+struct ConsultaHistorial {
+    antes_de: Option<i64>,
+}
+
+async fn historial_estudiante(
+    user: models::AuthUser,
+    State(state): State<AppState>,
+    Query(consulta): Query<ConsultaHistorial>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let Some(id) = user.id.filter(|_| user.rol.as_deref() == Some("estudiante")) else {
+        return Err(error_response(StatusCode::FORBIDDEN, "Historial exclusivo del estudiante"));
+    };
+    let mut filas = state.db.historial_estudiante(id, consulta.antes_de.unwrap_or(i64::MAX))
+        .map_err(|e| {
+            tracing::error!("Error leyendo historial: {e}");
+            err_500("No se pudo leer el historial")
+        })?;
+    let hay_mas = filas.len() > 50;
+    filas.truncate(50);
+    let siguiente = if hay_mas { filas.last().and_then(|f| f["id"].as_i64()) } else { None };
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"intentos": filas, "siguiente": siguiente})),
+    ))
 }
 
 async fn quiz_listar(

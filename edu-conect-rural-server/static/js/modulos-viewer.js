@@ -1,7 +1,7 @@
 /* js/modulos-viewer.js — Visor de Módulos Interactivos Educativos */
 (function() {
   var grid, empty, loading, viewerModal, buscar, materia, estado, reintentar;
-  var catalogo = null, cargando = false;
+  var catalogo = null, cargando = false, escHandler = null, focoAnterior = null;
 
   function init() {
     grid = document.getElementById('modulos-grid');
@@ -128,7 +128,10 @@
     // Crear modal con iframe
     removeViewer();
 
+    focoAnterior = document.activeElement;
     var overlay = document.createElement('div');
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-label', mod.titulo || 'Módulo educativo');
     overlay.className = 'modulo-overlay';
     overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.85);z-index:1000;display:flex;flex-direction:column;';
 
@@ -154,18 +157,23 @@
     });
 
     // Esc para cerrar
-    var escHandler = function(e) {
-      if (e.key === 'Escape') { removeViewer(); document.removeEventListener('keydown', escHandler); }
+    escHandler = function(e) {
+      if (e.key === 'Escape') removeViewer();
     };
     document.addEventListener('keydown', escHandler);
 
     viewerModal = overlay;
+    overlay.querySelector('.modulo-close').focus();
   }
 
   function removeViewer() {
     if (viewerModal) {
       viewerModal.remove();
       viewerModal = null;
+      if (escHandler) document.removeEventListener('keydown', escHandler);
+      escHandler = null;
+      if (focoAnterior && focoAnterior.isConnected) focoAnterior.focus();
+      focoAnterior = null;
     }
   }
 
@@ -176,10 +184,6 @@
 
   function hideLoading() {
     if (loading) loading.style.display = 'none';
-  }
-
-  function showEmpty() {
-    if (empty) empty.style.display = 'block';
   }
 
   function escHtml(str) {

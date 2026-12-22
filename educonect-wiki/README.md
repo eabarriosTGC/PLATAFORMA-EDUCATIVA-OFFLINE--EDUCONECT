@@ -18,3 +18,7 @@ Por defecto escucha únicamente loopback. Para pruebas LAN aisladas configurar W
 
 ## Evaluación
 Ver benchmark.md. No hay mediciones de rendimiento todavía.
+
+## DEV6-002 (primera entrega)
+En Linux con libzim-dev, libxapian-dev, libicu-dev y pkg-config: `cargo run --release --features zim`.
+GET `/api/library/{name}/metadata` abre un ZIM local y devuelve el número de artículos. Máximo dos aperturas simultáneas; exceso 503. Archivo inválido 422. El directorio debe ser administrado por un operador confiable y no modificarse concurrentemente (no es una defensa contra carreras de filesystem). No sirve HTML ni búsqueda. Windows con motor nativo aún no validado. El perfil sin motor permanece portable.

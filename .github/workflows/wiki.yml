@@ -25,3 +25,16 @@ jobs:
       - run: cargo +stable clippy --all-targets -- -D warnings
       - run: cargo +stable test
       - run: cargo +stable build --release
+  wiki-zim:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: educonect-wiki
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libzim-dev libxapian-dev libicu-dev pkg-config
+      - run: rustup toolchain install stable --component rustfmt --component clippy
+      - run: cargo +stable fmt --check
+      - run: cargo +stable clippy --features zim --all-targets -- -D warnings
+      - run: cargo +stable test --features zim
+      - run: cargo +stable build --release --features zim

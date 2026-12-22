@@ -1,5 +1,7 @@
 use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
 use serde::Serialize;
+#[cfg(feature = "zim")]
+mod reader;
 use std::{
     io,
     net::SocketAddr,
@@ -44,7 +46,11 @@ fn scan(root: &Path) -> io::Result<Vec<Archive>> {
 async fn health() -> Json<Health> {
     Json(Health {
         status: "ok",
-        reader: "not_implemented",
+        reader: if cfg!(feature = "zim") {
+            "metadata_only"
+        } else {
+            "not_implemented"
+        },
     })
 }
 
@@ -57,10 +63,12 @@ async fn library(State(root): State<Arc<PathBuf>>) -> Result<Json<Vec<Archive>>,
 }
 
 fn app(root: PathBuf) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/health", get(health))
-        .route("/api/library", get(library))
-        .with_state(Arc::new(root))
+        .route("/api/library", get(library));
+    #[cfg(feature = "zim")]
+    let router = router.route("/api/library/{name}/metadata", get(reader::metadata));
+    router.with_state(Arc::new(root))
 }
 
 #[tokio::main]
@@ -110,7 +118,14 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["reader"], "not_implemented");
+        assert_eq!(
+            json["reader"],
+            if cfg!(feature = "zim") {
+                "metadata_only"
+            } else {
+                "not_implemented"
+            }
+        );
     }
 
     #[tokio::test]

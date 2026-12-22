@@ -388,12 +388,16 @@ where
 
     fn call(&mut self, req: Request) -> Self::Future {
         let mut inner = self.inner.clone();
-        let rol = req
-            .extensions()
-            .get::<AuthUser>()
-            .and_then(|u| u.rol.clone());
+        let Some(user) = req.extensions().get::<AuthUser>() else {
+            return Box::pin(async {
+                Ok(auth_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "No autenticado",
+                ))
+            });
+        };
 
-        if !permite(rol.as_deref(), self.ambito) {
+        if !permite(user.rol.as_deref(), self.ambito) {
             // 403: el token es válido, pero este rol no tiene esta sección.
             return Box::pin(async move {
                 Ok(auth_error_response(StatusCode::FORBIDDEN, MSG_SIN_AMBITO))
@@ -510,6 +514,26 @@ pub async fn estadisticas_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ambito_sin_identidad_rechaza_todos_los_ambitos() {
+        use axum::{body::Body, routing::get, Router};
+        use tower::ServiceExt;
+
+        for ambito in [
+            Ambito::CuentaPropia,
+            Ambito::PerfilDocente,
+            Ambito::BancoDeQuizzes,
+            Ambito::Administracion,
+            Ambito::ResponderActividad,
+        ] {
+            let app = Router::new()
+                .route("/", get(|| async { StatusCode::OK }))
+                .layer(AmbitoLayer::new(ambito));
+            let response = app.oneshot(Request::new(Body::empty())).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{ambito:?}");
+        }
+    }
 
     #[test]
     fn test_create_and_decode_token() {

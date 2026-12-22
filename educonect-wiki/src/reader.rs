@@ -68,6 +68,30 @@ pub async fn metadata(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn valid_fixture_returns_four_articles() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/zim");
+        let response = crate::app(root)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/library/fixture_d05b.zim/metadata")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["articles"], 4);
+    }
+
     #[test]
     fn rejects_paths_outside_library() {
         for name in ["../a.zim", "a/b.zim", "a\\b.zim", "C:a.zim", "a.txt"] {

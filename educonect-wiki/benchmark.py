@@ -1,0 +1,46 @@
+"""Closed-loop HTTP smoke load; standard library only."""
+import argparse
+import concurrent.futures
+import json
+import math
+import random
+import time
+import urllib.request
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("url")
+    p.add_argument("--users", type=int, default=30)
+    p.add_argument("--seconds", type=int, default=300)
+    a = p.parse_args()
+    if not 1 <= a.users <= 100 or a.seconds < 1:
+        p.error("users must be 1..100 and seconds positive")
+    start = time.monotonic()
+    deadline = start + a.seconds
+    def worker(i):
+        rng = random.Random(i)
+        times, errors = [], 0
+        while time.monotonic() < deadline:
+            t = time.monotonic()
+            try:
+                with urllib.request.urlopen(a.url, timeout=10) as r:
+                    data = json.load(r)
+                    if r.status != 200 or not isinstance(data, list):
+                        raise ValueError("expected library array")
+                times.append((time.monotonic() - t) * 1000)
+            except Exception:
+                errors += 1
+            time.sleep(min(rng.uniform(1, 3), max(0, deadline-time.monotonic())))
+        return times, errors
+    with concurrent.futures.ThreadPoolExecutor(max_workers=a.users) as pool:
+        results = list(pool.map(worker, range(a.users)))
+    elapsed = time.monotonic()-start
+    times = sorted(t for ts, _ in results for t in ts)
+    errors = sum(e for _, e in results)
+    def pct(q):
+        return round(times[max(0, math.ceil(q*len(times))-1)], 2) if times else None
+    total = len(times)+errors
+    print(json.dumps({"scope":"library inventory only","users":a.users,"elapsed_s":elapsed,"success":len(times),"errors":errors,"error_rate":errors/total if total else None,"requests_per_second":total/elapsed,"p50_ms":pct(.5),"p95_ms":pct(.95),"p99_ms":pct(.99)}, indent=2))
+    return int(errors > 0 or not times)
+if __name__ == "__main__":
+    raise SystemExit(main())

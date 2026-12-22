@@ -1,0 +1,145 @@
+use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
+use serde::Serialize;
+use std::{
+    io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+#[derive(Serialize)]
+struct Archive {
+    name: String,
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+struct Health {
+    status: &'static str,
+    reader: &'static str,
+}
+
+fn scan(root: &Path) -> io::Result<Vec<Archive>> {
+    let mut archives = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("zim") {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            archives.push(Archive {
+                name: name.to_owned(),
+                bytes: entry.metadata()?.len(),
+            });
+        }
+    }
+    archives.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(archives)
+}
+
+async fn health() -> Json<Health> {
+    Json(Health {
+        status: "ok",
+        reader: "not_implemented",
+    })
+}
+
+async fn library(State(root): State<Arc<PathBuf>>) -> Result<Json<Vec<Archive>>, StatusCode> {
+    tokio::task::spawn_blocking(move || scan(&root))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map(Json)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn app(root: PathBuf) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/api/library", get(library))
+        .with_state(Arc::new(root))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let addr: SocketAddr = std::env::var("WIKI_LISTEN")
+        .unwrap_or_else(|_| "127.0.0.1:8090".into())
+        .parse()?;
+    let root = PathBuf::from(std::env::var("WIKI_ZIM_DIR").unwrap_or_else(|_| "./zim".into()))
+        .canonicalize()?;
+    if !root.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WIKI_ZIM_DIR must be a directory",
+        )
+        .into());
+    }
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    eprintln!("EduConect Wiki listening on {}", listener.local_addr()?);
+    axum::serve(listener, app(root))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn health_does_not_claim_reader_is_ready() {
+        let response = app(PathBuf::from("missing"))
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["reader"], "not_implemented");
+    }
+
+    #[tokio::test]
+    async fn missing_library_returns_503() {
+        let response = app(PathBuf::from("/nonexistent-educonect-wiki-test"))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/library")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn scan_only_regular_zim_files() {
+        let root = std::env::temp_dir().join(format!("educonect-wiki-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("b.zim"), b"fixture").unwrap();
+        std::fs::write(root.join("a.txt"), b"ignore").unwrap();
+        std::fs::create_dir(root.join("directory.zim")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("b.zim"), root.join("link.zim")).unwrap();
+        let result = scan(&root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].name, "b.zim");
+        assert_eq!(result[0].bytes, 7);
+    }
+}

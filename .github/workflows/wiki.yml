@@ -1,0 +1,27 @@
+name: Wiki service
+on:
+  pull_request:
+    paths:
+      - 'educonect-wiki/**'
+      - '.github/workflows/wiki.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'educonect-wiki/**'
+      - '.github/workflows/wiki.yml'
+jobs:
+  wiki:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: educonect-wiki
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --component rustfmt --component clippy
+      - run: cargo +stable fmt --check
+      - run: cargo +stable clippy --all-targets -- -D warnings
+      - run: cargo +stable test
+      - run: cargo +stable build --release

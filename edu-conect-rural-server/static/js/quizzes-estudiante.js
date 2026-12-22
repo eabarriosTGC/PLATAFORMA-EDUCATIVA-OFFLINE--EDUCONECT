@@ -201,6 +201,8 @@
       .then(function (resultado) {
         if (!sigueVigente()) return;
         entregaPendiente = null;
+        var pendiente = document.getElementById('quiz-envio-pendiente');
+        if (pendiente) pendiente.remove();
         // R3-004: el envío salió, así que el aviso de sesión cerrada ya no aplica.
         quitarAvisoSesion();
         // R3-003: un 200 no siempre significa «guardado». El servidor contesta
@@ -252,6 +254,17 @@
         }
         aviso.textContent = 'No se confirmó el registro. Puedes reenviar las mismas respuestas sin crear otro intento. No cierres esta página si deseas reintentar.';
       });
+  }
+  var sesionObservada = typeof tokenEstudiante === 'function' ? tokenEstudiante() : '';
+  if (typeof onStateChange === 'function') {
+    onStateChange(function () {
+      var actual = typeof tokenEstudiante === 'function' ? tokenEstudiante() : '';
+      if (actual !== sesionObservada) {
+        sesionObservada = actual;
+        player.innerHTML = '';
+        mostrarCatalogo();
+      }
+    });
   }
   mostrarCatalogo();
   if (location.hash === '#cuestionarios') setTimeout(function () { setView('cuestionarios'); }, 0);

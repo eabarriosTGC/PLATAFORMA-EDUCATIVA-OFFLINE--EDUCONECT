@@ -1,0 +1,20 @@
+# Protocolo comparativo — 4 GB RAM / 30 estudiantes
+
+Comparar lector integrado, Kiwix Serve y EduConect Wiki con motor implementado (DEV6-002/003/004).
+DEV6-001 solo admite medición de salud e inventario; no comparar estos endpoints con lectura real.
+
+## Entorno
+Servidor físico o VM con 4 GiB RAM total, misma CPU, disco, SO, configuración swap y red LAN. Registrar versiones, SHA-256 del ZIM español, tamaño y configuración de cada servicio. Generador de carga en otro equipo. Sin Internet durante lectura. Mantener servidor educativo activo en las tres variantes y medir su impacto. Ejecutar una variante por vez.
+
+## Carga
+30 usuarios virtuales, 60 s calentamiento, 300 s medición, pausa 1–3 s entre solicitudes. Tres repeticiones por variante, orden alternado. Separar arranque frío de caché caliente. Usar corpus fijo de artículos con imágenes, enlaces y búsquedas; comprobar contenido esperado, no solo HTTP 200. Registrar fallos y timeouts. No vaciar caché del SO en equipos compartidos.
+
+## Métricas
+RSS/PSS de procesos, memoria total del nodo, swap, CPU, arranque, p50/p95/p99, throughput, errores, latencia de evaluación educativa concurrente. Registrar resultados crudos y versiones. Objetivos preliminares, no resultados: error <1%, p95 artículos <2 s, p95 búsqueda <3 s, sin OOM ni swap sostenido, degradación p95 educativa <20%. Ajustar tras línea base.
+
+## Sonda inicial
+python3 benchmark.py http://127.0.0.1:8090/api/library --users 30 --seconds 300
+Esta sonda mide únicamente HTTP de inventario, no Wikipedia. Ejecutar calentamiento separado. Registrar RAM/CPU externamente. No equivale a 30 alumnos reales.
+
+## Seguridad
+Origen separado, sin proxy de artículos bajo el origen educativo, sin credenciales compartidas, biblioteca solo lectura. Verificar cookies, CORS, almacenamiento y enlaces con navegador real antes de integración. No declarar H3 cerrado por separación de puerto solamente.

@@ -234,6 +234,49 @@ pub async fn resource(
         .into_response())
 }
 
+// A separate document URL preserves relative ZIM links. The sandbox prevents
+// scripts and same-origin access; this is not a complete browser isolation audit.
+pub async fn document(
+    State(root): State<Arc<PathBuf>>,
+    RoutePath((name, path)): RoutePath<(String, String)>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if path.is_empty() || path.len() > 2048 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let permit = OPEN_LIMIT
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let (mime, bytes) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        with_reader(&root, &name, persistent_mode(), |archive| {
+            match read_from(archive, &path) {
+                Ok(article) => Ok((
+                    "text/html; charset=utf-8".to_owned(),
+                    article.html.into_bytes(),
+                )),
+                Err(StatusCode::UNSUPPORTED_MEDIA_TYPE) => read_raster(archive, &path),
+                Err(status) => Err(status),
+            }
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime.as_str()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,6 +332,41 @@ mod tests {
             })
             .unwrap();
             assert!(article.html.contains("FIXTURE-D05B-PORTADA"));
+        }
+    }
+
+    #[tokio::test]
+    async fn document_navigation_has_sandbox_and_relative_links() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/zim");
+        for (path, marker) in [
+            ("Portada", "FIXTURE-D05B-PORTADA"),
+            ("Glosario", "FIXTURE-D05B-GLOSARIO"),
+            ("Estaci%C3%B3n_La_Esperanza", "FIXTURE-D05B-ESTACION"),
+        ] {
+            let response = crate::app(root.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/content/fixture_d05b.zim/A/{path}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(response.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .starts_with("sandbox;"));
+            let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains(marker));
         }
     }
 

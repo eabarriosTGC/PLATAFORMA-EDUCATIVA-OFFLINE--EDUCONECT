@@ -225,7 +225,17 @@
       <!-- Vista Módulos Interactivos -->
       <section id="view-modulos" class="view-section view-hidden">
         <div class="section-title">🎮 Módulos Interactivos</div>
-        <div class="modulos-grid" id="modulos-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px;"></div>
+        <div style="display:flex;flex-wrap:wrap;gap:12px;margin-bottom:16px;">
+          <label style="flex:1 1 200px;">Buscar módulo
+            <input id="modulos-buscar" type="search" class="search-input" placeholder="Título o tema" style="width:100%;min-height:44px;">
+          </label>
+          <label style="flex:1 1 160px;">Materia
+            <select id="modulos-materia" style="width:100%;min-height:44px;"><option value="">Todas</option></select>
+          </label>
+          <button id="modulos-reintentar" type="button" hidden>Volver a cargar</button>
+        </div>
+        <p id="modulos-estado" role="status" aria-live="polite"></p>
+        <div class="modulos-grid" id="modulos-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,240px),1fr));gap:16px;"></div>
         <div class="empty-state" id="modulos-empty" style="display:none;">No se encontraron módulos.</div>
         <div id="modulos-loading" style="text-align:center;padding:48px;display:none;">
           <div style="font-size:2rem;animation:spin 1s linear infinite;">⏳</div>

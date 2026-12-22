@@ -1,11 +1,20 @@
 /* js/modulos-viewer.js — Visor de Módulos Interactivos Educativos */
 (function() {
-  var grid, empty, loading, viewerModal;
+  var grid, empty, loading, viewerModal, buscar, materia, estado, reintentar;
+  var catalogo = null, cargando = false;
 
   function init() {
     grid = document.getElementById('modulos-grid');
     empty = document.getElementById('modulos-empty');
     loading = document.getElementById('modulos-loading');
+
+    buscar = document.getElementById('modulos-buscar');
+    materia = document.getElementById('modulos-materia');
+    estado = document.getElementById('modulos-estado');
+    reintentar = document.getElementById('modulos-reintentar');
+    if (buscar) buscar.addEventListener('input', aplicarFiltros);
+    if (materia) materia.addEventListener('change', aplicarFiltros);
+    if (reintentar) reintentar.addEventListener('click', loadModulos);
 
     // Cargar cuando se active la vista
     onStateChange(function(state) {
@@ -21,25 +30,59 @@
   }
 
   function loadModulos() {
-    if (!grid) return;
-    if (grid.children.length > 0) return; // ya cargados
-
+    if (!grid || cargando || catalogo !== null) return;
+    cargando = true;
     showLoading();
-    
+    if (reintentar) reintentar.hidden = true;
+    if (estado) estado.textContent = 'Cargando módulos…';
     fetch('/api/modulos')
-      .then(function(r) { return r.json(); })
+      .then(function(r) {
+        if (!r.ok) throw new Error('Catálogo no disponible');
+        return r.json();
+      })
       .then(function(data) {
+        if (!data || !Array.isArray(data.modulos)) throw new Error('Catálogo inválido');
+        catalogo = data.modulos;
+        cargando = false;
         hideLoading();
-        if (!data.modulos || data.modulos.length === 0) {
-          showEmpty();
-          return;
+        if (materia) {
+          var categorias = Array.from(new Set(catalogo.map(function(m) { return m.categoria; }).filter(Boolean))).sort();
+          categorias.forEach(function(c) {
+            var opcion = document.createElement('option');
+            opcion.value = c;
+            opcion.textContent = c;
+            materia.appendChild(opcion);
+          });
         }
-        renderGrid(data.modulos);
+        aplicarFiltros();
       })
       .catch(function() {
+        catalogo = null;
+        cargando = false;
         hideLoading();
-        showEmpty();
+        if (estado) estado.textContent = 'No se pudo cargar el catálogo. Comprueba la conexión al servidor local.';
+        if (reintentar) reintentar.hidden = false;
       });
+  }
+
+  function normalizar(valor) {
+    return String(valor || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  }
+
+  function aplicarFiltros() {
+    if (catalogo === null) return;
+    var consulta = normalizar(buscar && buscar.value);
+    var categoria = materia && materia.value;
+    var visibles = catalogo.filter(function(m) {
+      return (!categoria || m.categoria === categoria) &&
+        normalizar([m.titulo, m.descripcion, m.categoria].join(' ')).includes(consulta);
+    });
+    renderGrid(visibles);
+    if (empty) {
+      empty.textContent = catalogo.length ? 'No hay módulos que coincidan con los filtros.' : 'No hay módulos instalados.';
+      empty.style.display = visibles.length ? 'none' : 'block';
+    }
+    if (estado) estado.textContent = visibles.length + ' de ' + catalogo.length + ' módulos';
   }
 
   function renderGrid(modulos) {
@@ -53,6 +96,11 @@
   function createCard(mod) {
     var card = document.createElement('div');
     card.className = 'modulo-card';
+    card.tabIndex = 0;
+    card.setAttribute('role', 'button');
+    card.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); abrirModulo(mod); }
+    });
     card.style.cssText = 'background:var(--card, #fff);border-radius:16px;padding:20px;cursor:pointer;transition:transform 0.2s,box-shadow 0.2s;display:flex;flex-direction:column;gap:8px;border:1px solid var(--border);';
     card.onmouseenter = function() { this.style.transform='translateY(-4px)'; this.style.boxShadow='0 8px 25px rgba(0,0,0,0.15)'; };
     card.onmouseleave = function() { this.style.transform=''; this.style.boxShadow=''; };
@@ -90,10 +138,11 @@
       '<button class="modulo-close" style="background:var(--accent);border:none;color:#fff;padding:6px 14px;border-radius:8px;cursor:pointer;font-size:0.9rem;">✕ Cerrar</button>' +
       '<span style="color:var(--text);font-weight:600;flex:1;">' + escHtml(mod.titulo) + '</span>' +
       '<span style="color:var(--text-muted);font-size:0.8rem;">' + escHtml(mod.categoria) + '</span>' +
-      '<a href="' + escAttr(mod.path) + '" target="_blank" style="color:var(--accent);text-decoration:none;font-size:0.8rem;">🔗 Abrir en pestaña</a>';
+      '<a href="' + escAttr(mod.path) + '" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:none;font-size:0.8rem;">🔗 Abrir en pestaña</a>';
 
     var iframe = document.createElement('iframe');
     iframe.src = mod.path;
+    iframe.title = mod.titulo || 'Módulo educativo';
     iframe.style.cssText = 'flex:1;width:100%;border:none;background:#fff;';
 
     overlay.appendChild(toolbar);

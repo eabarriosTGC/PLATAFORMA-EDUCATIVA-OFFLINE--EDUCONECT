@@ -83,6 +83,8 @@
     document.getElementById('quiz-finish').onclick = mostrarCatalogo;
   }
   function mostrarCatalogo() {
+    generacion++;
+    entregaPendiente = null;
     player.hidden = true;
     catalogo.hidden = false;
     catalogo.innerHTML = '<div class="empty-state">Cargando cuestionarios…</div>';
@@ -132,19 +134,24 @@
   // respuesta perdida no cree un segundo intento (S13). «Intentar de nuevo» vuelve a
   // llamar a cargar(), que genera clave nueva: eso es un intento distinto y deliberado.
   var claveIntentoActual = null;
+  var entregaPendiente = null;
+  var generacion = 0;
   function cargar(id) {
+    var carga = ++generacion;
+    entregaPendiente = null;
     claveIntentoActual = claveIdempotencia();
     catalogo.hidden = true;
     player.hidden = false;
     player.innerHTML = '<div class="empty-state">Preparando actividad…</div>';
     api('/api/quizzes/' + id + '/jugar').then(function (quiz) {
+      if (carga !== generacion) return;
       player.innerHTML = '<button class="quiz-secondary" id="quiz-back" type="button">← Volver</button>' +
         '<h2>' + texto(quiz.titulo) + '</h2><p>' + texto(quiz.descripcion) + '</p><form id="quiz-form">' +
         quiz.preguntas.map(function (q, i) { return '<section class="quiz-question" data-question="' + i + '"><h3>' + (i + 1) + '. ' + texto(q.text) + '</h3>' + campoPregunta(q, i) + '</section>'; }).join('') +
         '<div class="quiz-actions"><button class="quiz-primary" type="submit">Calificar actividad</button></div></form>';
       document.getElementById('quiz-back').onclick = mostrarCatalogo;
       document.getElementById('quiz-form').onsubmit = function (e) { e.preventDefault(); enviar(quiz); };
-    }).catch(function (e) { player.innerHTML = '<button class="quiz-secondary" id="quiz-back">← Volver</button><div class="empty-state">' + texto(e.message) + '</div>'; document.getElementById('quiz-back').onclick = mostrarCatalogo; });
+    }).catch(function (e) { if (carga !== generacion) return; player.innerHTML = '<button class="quiz-secondary" id="quiz-back">← Volver</button><div class="empty-state">' + texto(e.message) + '</div>'; document.getElementById('quiz-back').onclick = mostrarCatalogo; });
   }
   function respuestas(quiz) {
     return quiz.preguntas.map(function (q, i) {
@@ -160,15 +167,40 @@
   }
   function enviar(quiz) {
     var boton = player.querySelector('[type="submit"]');
+    if (!boton || boton.disabled) return;
+    var token = typeof tokenEstudiante === 'function' ? tokenEstudiante() : '';
+    if (!token) {
+      avisarSesion();
+      pedirLogin('Entra antes de enviar la actividad.');
+      return;
+    }
+    if (entregaPendiente && entregaPendiente.token !== token) {
+      alert('La sesión cambió. Por seguridad, vuelve al catálogo y abre la actividad de nuevo.');
+      return;
+    }
+    if (!entregaPendiente) {
+      entregaPendiente = {
+        token: token,
+        cuerpo: JSON.stringify({ respuestas: respuestas(quiz), clave_idempotencia: claveIntentoActual || claveIdempotencia() })
+      };
+    }
+    var envio = generacion;
+    var formActual = document.getElementById('quiz-form');
+    formActual.querySelectorAll('input,select').forEach(function(n) { n.disabled = true; });
     boton.disabled = true;
     boton.textContent = 'Calificando…';
+    function sigueVigente() {
+      return envio === generacion && token === (typeof tokenEstudiante === 'function' ? tokenEstudiante() : '');
+    }
     // La clave hace que un reenvío (o un reintento sin red) no cree otro intento.
     api('/api/quizzes/' + quiz.id + '/responder', {
       method: 'POST',
       headers: cabecerasSesion(),
-      body: JSON.stringify({ respuestas: respuestas(quiz), clave_idempotencia: claveIntentoActual || claveIdempotencia() })
+      body: entregaPendiente.cuerpo
     })
       .then(function (resultado) {
+        if (!sigueVigente()) return;
+        entregaPendiente = null;
         // R3-004: el envío salió, así que el aviso de sesión cerrada ya no aplica.
         quitarAvisoSesion();
         // R3-003: un 200 no siempre significa «guardado». El servidor contesta
@@ -176,14 +208,8 @@
         // nada: sesión del admin del dispositivo, o un cuestionario sin
         // preguntas. Ahí no se toca el último intento local ni se presenta el
         // resultado como evidencia guardada, porque no lo es.
-        var persistido = resultado.persistido !== false;
+        var persistido = resultado.persistido === true;
         var motivo = typeof resultado.motivo === 'string' ? resultado.motivo : '';
-        if (persistido) {
-          var estudiante = (typeof AppState !== 'undefined' && AppState.usuario) || 'Estudiante';
-          try {
-            localStorage.setItem('educonect_quiz_ultimo_' + quiz.id, JSON.stringify({ porcentaje: resultado.porcentaje, fecha: new Date().toISOString(), estudiante: estudiante }));
-          } catch (e) { /* sin storage: no hay último intento que recordar */ }
-        }
         // S18: si el docente no habilitó «mostrar respuestas correctas», el
         // servidor manda `detalle` vacío. Entonces se muestra el puntaje y la
         // línea de «N de M correctas», sin pintar ninguna pregunta.
@@ -204,6 +230,7 @@
         document.getElementById('quiz-finish').onclick = mostrarCatalogo;
       })
       .catch(function (e) {
+        if (!sigueVigente()) return;
         boton.disabled = false;
         boton.textContent = 'Calificar actividad';
         if (e && e.status === 401) {
@@ -215,7 +242,15 @@
           avisarSinIntentos(e.message);
           return;
         }
-        alert((e && e.message) || 'No se pudo calificar la actividad');
+        boton.textContent = 'Reintentar el mismo envío';
+        var aviso = document.getElementById('quiz-envio-pendiente');
+        if (!aviso) {
+          aviso = document.createElement('p');
+          aviso.id = 'quiz-envio-pendiente';
+          aviso.setAttribute('role', 'alert');
+          formActual.appendChild(aviso);
+        }
+        aviso.textContent = 'No se confirmó el registro. Puedes reenviar las mismas respuestas sin crear otro intento. No cierres esta página si deseas reintentar.';
       });
   }
   mostrarCatalogo();

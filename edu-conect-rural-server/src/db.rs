@@ -1477,6 +1477,35 @@ impl Database {
         )?)
     }
 
+    /// Historial propio: no devuelve respuestas ni claves de idempotencia.
+    pub fn historial_estudiante(
+        &self,
+        usuario_id: i64,
+        antes_de: i64,
+    ) -> Result<Vec<serde_json::Value>, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.quiz_id, q.titulo, i.numero, i.porcentaje, \
+                    i.correctas, i.total, i.enviado_en \
+             FROM intentos i JOIN quizzes q ON q.id = i.quiz_id \
+             WHERE i.usuario_id = ?1 AND i.id < ?2 \
+             ORDER BY i.id DESC LIMIT 51",
+        )?;
+        let filas = stmt.query_map(params![usuario_id, antes_de], |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, i64>(0)?,
+                "quiz_id": row.get::<_, i64>(1)?,
+                "titulo": row.get::<_, String>(2)?,
+                "numero": row.get::<_, i64>(3)?,
+                "porcentaje": row.get::<_, f64>(4)?,
+                "correctas": row.get::<_, i64>(5)?,
+                "total": row.get::<_, i64>(6)?,
+                "enviado_en": row.get::<_, String>(7)?
+            }))
+        })?;
+        Ok(filas.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Nómina de una actividad (S5): quién envió al menos un intento.
     ///
     /// Solo estudiantes: un intento de un docente o del admin no es un

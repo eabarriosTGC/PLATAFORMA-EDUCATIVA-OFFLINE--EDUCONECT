@@ -55,6 +55,7 @@
           });
         }
         aplicarFiltros();
+        renderRutas();
       })
       .catch(function() {
         catalogo = null;
@@ -83,6 +84,38 @@
       empty.style.display = visibles.length ? 'none' : 'block';
     }
     if (estado) estado.textContent = visibles.length + ' de ' + catalogo.length + ' módulos';
+  }
+
+  function renderRutas() {
+    var destino = document.getElementById('rutas-aprendizaje-lista');
+    if (!destino || !catalogo) return;
+    destino.replaceChildren();
+    var rutas = [
+      { titulo: 'Matemáticas en el entorno cotidiano', pasos: ['mate-201', 'mate-202', 'mate-203', 'mate-204'] },
+      { titulo: 'Explorando el entorno de La Guajira', pasos: ['cien-301', 'cien-302', 'cien-303'] }
+    ];
+    rutas.forEach(function(ruta) {
+      var seccion = document.createElement('section');
+      var titulo = document.createElement('h3');
+      titulo.textContent = ruta.titulo;
+      seccion.appendChild(titulo);
+      var lista = document.createElement('ol');
+      ruta.pasos.forEach(function(id) {
+        var mod = catalogo.find(function(m) { return m.id === id; });
+        var paso = document.createElement('li');
+        var boton = document.createElement('button');
+        boton.type = 'button';
+        boton.className = 'quiz-secondary';
+        boton.style.cssText = 'min-height:44px;white-space:normal;text-align:left;margin:4px 0;';
+        boton.textContent = mod ? mod.titulo : 'Recurso no instalado (' + id + ')';
+        boton.disabled = !mod;
+        if (mod) boton.onclick = function() { abrirModulo(mod); };
+        paso.appendChild(boton);
+        lista.appendChild(paso);
+      });
+      seccion.appendChild(lista);
+      destino.appendChild(seccion);
+    });
   }
 
   function renderGrid(modulos) {

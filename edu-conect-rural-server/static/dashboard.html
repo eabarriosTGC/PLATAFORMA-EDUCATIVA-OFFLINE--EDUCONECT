@@ -235,6 +235,11 @@
           <button id="modulos-reintentar" type="button" hidden>Volver a cargar</button>
         </div>
         <p id="modulos-estado" role="status" aria-live="polite"></p>
+        <details id="rutas-aprendizaje" style="margin-bottom:20px;">
+          <summary>Rutas de aprendizaje sugeridas</summary>
+          <p>Explora los módulos en este orden. Son propuestas de estudio, no requisitos de grado.</p>
+          <div id="rutas-aprendizaje-lista"></div>
+        </details>
         <div class="modulos-grid" id="modulos-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,240px),1fr));gap:16px;"></div>
         <div class="empty-state" id="modulos-empty" style="display:none;">No se encontraron módulos.</div>
         <div id="modulos-loading" style="text-align:center;padding:48px;display:none;">

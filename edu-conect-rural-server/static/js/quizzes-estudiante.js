@@ -320,10 +320,51 @@
   var inicioEntrar = document.getElementById('mi-aprendizaje-entrar');
   var inicioHistorial = document.getElementById('mi-aprendizaje-historial');
   var inicioSolicitud = 0;
+  var recomendaciones = document.getElementById('mi-aprendizaje-recomendaciones');
+  var sugerencias = document.getElementById('mi-aprendizaje-sugerencias');
+  function mostrarSugerencias(intentos, solicitud, token) {
+    if (!recomendaciones || !sugerencias) return;
+    var recientes = new Map();
+    intentos.forEach(function(i) {
+      if (!recientes.has(i.quiz_id)) recientes.set(i.quiz_id, i);
+    });
+    var candidatos = Array.from(recientes.values()).filter(function(i) {
+      return typeof i.porcentaje === 'number' && i.porcentaje < 70;
+    }).sort(function(a, b) { return a.porcentaje - b.porcentaje; });
+    api('/api/quizzes', { cache: 'no-store' }).then(function(disponibles) {
+      if (solicitud !== inicioSolicitud || token !== tokenEstudiante()) return;
+      if (!Array.isArray(disponibles)) return;
+      var ids = new Set(disponibles.map(function(q) { return q.id; }));
+      candidatos.filter(function(i) { return ids.has(i.quiz_id); }).slice(0, 3).forEach(function(i) {
+        var fila = document.createElement('article');
+        var titulo = document.createElement('h4');
+        titulo.textContent = i.titulo;
+        var razon = document.createElement('p');
+        razon.textContent = 'Tu último intento obtuvo ' + i.porcentaje + '%. Puedes repasar este tema antes de volver a practicar.';
+        var boton = document.createElement('button');
+        boton.type = 'button';
+        boton.className = 'quiz-secondary';
+        boton.textContent = 'Consultar actividad';
+        boton.onclick = function() {
+          if (token !== tokenEstudiante()) return;
+          setView('cuestionarios');
+          cargar(i.quiz_id);
+        };
+        fila.append(titulo, razon, boton);
+        sugerencias.appendChild(fila);
+      });
+      if (!sugerencias.children.length) {
+        sugerencias.textContent = 'Explora nuevas actividades o repasa los temas que quieras reforzar.';
+      }
+      recomendaciones.hidden = false;
+    }).catch(function() { /* sin catálogo confirmado no se ofrecen enlaces */ });
+  }
   function actualizarInicio() {
     if (!inicioEstado) return;
     var solicitud = ++inicioSolicitud;
     inicioUltimo.hidden = true;
+    if (recomendaciones) recomendaciones.hidden = true;
+    if (sugerencias) sugerencias.replaceChildren();
     ['titulo', 'resultado', 'fecha'].forEach(function(campo) {
       document.getElementById('mi-aprendizaje-' + campo).textContent = '';
     });
@@ -338,6 +379,7 @@
     api('/api/usuarios/me/intentos', { headers: cabecerasSesion(), cache: 'no-store' }).then(function(data) {
       if (solicitud !== inicioSolicitud || token !== tokenEstudiante()) return;
       if (!Array.isArray(data.intentos)) throw new Error('Historial inválido');
+      mostrarSugerencias(data.intentos, solicitud, token);
       var ultimo = data.intentos[0];
       if (!ultimo) {
         inicioEstado.textContent = 'Todavía no tienes evaluaciones registradas. Explora los cuestionarios disponibles.';

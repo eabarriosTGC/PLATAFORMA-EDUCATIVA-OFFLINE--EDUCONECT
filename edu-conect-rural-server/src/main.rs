@@ -1373,17 +1373,29 @@ async fn historial_estudiante(
     State(state): State<AppState>,
     Query(consulta): Query<ConsultaHistorial>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
-    let Some(id) = user.id.filter(|_| user.rol.as_deref() == Some("estudiante")) else {
-        return Err(error_response(StatusCode::FORBIDDEN, "Historial exclusivo del estudiante"));
+    let Some(id) = user
+        .id
+        .filter(|_| user.rol.as_deref() == Some("estudiante"))
+    else {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "Historial exclusivo del estudiante",
+        ));
     };
-    let mut filas = state.db.historial_estudiante(id, consulta.antes_de.unwrap_or(i64::MAX))
+    let mut filas = state
+        .db
+        .historial_estudiante(id, consulta.antes_de.unwrap_or(i64::MAX))
         .map_err(|e| {
             tracing::error!("Error leyendo historial: {e}");
             err_500("No se pudo leer el historial")
         })?;
     let hay_mas = filas.len() > 50;
     filas.truncate(50);
-    let siguiente = if hay_mas { filas.last().and_then(|f| f["id"].as_i64()) } else { None };
+    let siguiente = if hay_mas {
+        filas.last().and_then(|f| f["id"].as_i64())
+    } else {
+        None
+    };
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({"intentos": filas, "siguiente": siguiente})),

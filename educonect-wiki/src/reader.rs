@@ -8,12 +8,51 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio::sync::Semaphore;
 use zim_rs::archive::Archive;
 
 static OPEN_LIMIT: Semaphore = Semaphore::const_new(2);
+
+// Each slot owns at most one native archive. Never evict a busy slot.
+type Slot = Mutex<Option<(PathBuf, Archive)>>;
+static SLOTS: [Slot; 2] = [Mutex::new(None), Mutex::new(None)];
+
+fn with_reader<T>(
+    root: &Path,
+    name: &str,
+    persistent: bool,
+    f: impl FnOnce(&Archive) -> Result<T, StatusCode>,
+) -> Result<T, StatusCode> {
+    if !persistent {
+        return f(&open(root, name)?);
+    }
+    let key = archive_path(root, name)?;
+    // Prefer a matching idle reader, then an idle slot. No unbounded queue.
+    for slot in &SLOTS {
+        if let Ok(guard) = slot.try_lock() {
+            if let Some((cached, archive)) = guard.as_ref() {
+                if cached == &key {
+                    return f(archive);
+                }
+            }
+        }
+    }
+    for slot in &SLOTS {
+        if let Ok(mut guard) = slot.try_lock() {
+            // Drop before opening so replacement cannot exceed the slot budget.
+            *guard = None;
+            *guard = Some((key, open(root, name)?));
+            return f(&guard.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?.1);
+        }
+    }
+    Err(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn persistent_mode() -> bool {
+    std::env::var("WIKI_READER_MODE").as_deref() == Ok("persistent")
+}
 
 #[derive(Serialize)]
 pub struct Metadata {
@@ -46,9 +85,10 @@ fn open(root: &Path, name: &str) -> Result<Archive, StatusCode> {
 }
 
 fn inspect(root: &Path, name: &str) -> Result<Metadata, StatusCode> {
-    let archive = open(root, name)?;
-    Ok(Metadata {
-        articles: archive.get_articlecount(),
+    with_reader(root, name, persistent_mode(), |archive| {
+        Ok(Metadata {
+            articles: archive.get_articlecount(),
+        })
     })
 }
 
@@ -84,7 +124,10 @@ fn read_article(root: &Path, name: &str, path: &str) -> Result<Article, StatusCo
     if path.is_empty() || path.len() > 2048 {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let archive = open(root, name)?;
+    with_reader(root, name, persistent_mode(), |archive| read_from(archive, path))
+}
+
+fn read_from(archive: &Archive, path: &str) -> Result<Article, StatusCode> {
     let entry = archive
         .get_entry_bypath_str(path)
         .map_err(|_| StatusCode::NOT_FOUND)?;
@@ -171,6 +214,18 @@ mod tests {
             read_article(&root, "fixture_d05b.zim", "A/nonexistent"),
             Err(StatusCode::NOT_FOUND)
         ));
+    }
+
+    #[test]
+    fn persistent_reader_returns_fixture_content() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/zim");
+        for _ in 0..3 {
+            let article = with_reader(&root, "fixture_d05b.zim", true, |archive| {
+                read_from(archive, "A/Portada")
+            })
+            .unwrap();
+            assert!(article.html.contains("FIXTURE-D05B-PORTADA"));
+        }
     }
 
     #[test]

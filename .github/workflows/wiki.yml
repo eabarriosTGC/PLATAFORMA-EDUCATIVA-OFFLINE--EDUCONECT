@@ -39,3 +39,20 @@ jobs:
       - run: bash ../tests/docker/verificar-fixture-zim.sh
       - run: cargo +stable test --features zim
       - run: cargo +stable build --release --features zim
+      - name: Smoke benchmark baseline and persistent
+        shell: bash
+        run: |
+          set -euo pipefail
+          for mode in baseline persistent; do
+            WIKI_READER_MODE="$mode" WIKI_ZIM_DIR=../tests/fixtures/zim target/release/educonect-wiki &
+            pid=$!
+            trap 'kill "$pid" 2>/dev/null || true' EXIT
+            for i in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:8090/health; then break; fi
+              sleep 1
+            done
+            python3 benchmark.py http://127.0.0.1:8090/api/library/fixture_d05b.zim/article --mode fixture --users 1 --seconds 5
+            kill "$pid"
+            wait "$pid" || true
+            trap - EXIT
+          done

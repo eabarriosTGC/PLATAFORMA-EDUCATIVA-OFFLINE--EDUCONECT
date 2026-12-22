@@ -530,10 +530,7 @@ mod tests {
             let app = Router::new()
                 .route("/", get(|| async { StatusCode::OK }))
                 .layer(AmbitoLayer::new(ambito));
-            let response = app
-                .oneshot(Request::new(Body::empty()))
-                .await
-                .unwrap();
+            let response = app.oneshot(Request::new(Body::empty())).await.unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{ambito:?}");
         }
     }

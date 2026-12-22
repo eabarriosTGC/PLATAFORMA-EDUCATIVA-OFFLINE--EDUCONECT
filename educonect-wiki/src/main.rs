@@ -69,7 +69,8 @@ fn app(root: PathBuf) -> Router {
     #[cfg(feature = "zim")]
     let router = router
         .route("/api/library/{name}/metadata", get(reader::metadata))
-        .route("/api/library/{name}/article", get(reader::article));
+        .route("/api/library/{name}/article", get(reader::article))
+        .route("/api/library/{name}/resource", get(reader::resource));
     router.with_state(Arc::new(root))
 }
 

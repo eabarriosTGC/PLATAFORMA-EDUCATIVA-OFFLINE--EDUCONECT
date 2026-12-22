@@ -1,7 +1,8 @@
 //! Read-only metadata and article extraction. HTML is returned as JSON.
 use axum::{
     extract::{Path as RoutePath, Query, State},
-    http::StatusCode,
+    http::{header, StatusCode},
+    response::IntoResponse,
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -124,7 +125,9 @@ fn read_article(root: &Path, name: &str, path: &str) -> Result<Article, StatusCo
     if path.is_empty() || path.len() > 2048 {
         return Err(StatusCode::BAD_REQUEST);
     }
-    with_reader(root, name, persistent_mode(), |archive| read_from(archive, path))
+    with_reader(root, name, persistent_mode(), |archive| {
+        read_from(archive, path)
+    })
 }
 
 fn read_from(archive: &Archive, path: &str) -> Result<Article, StatusCode> {
@@ -168,6 +171,67 @@ pub async fn article(
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+// Only inert raster formats are served; HTML, SVG and scripts are excluded.
+fn raster_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+fn read_raster(archive: &Archive, path: &str) -> Result<(String, Vec<u8>), StatusCode> {
+    let entry = archive
+        .get_entry_bypath_str(path)
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let item = entry
+        .get_item(true)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    let mime = item
+        .get_mimetype()
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    if !raster_mime(&mime) {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    let blob = item
+        .get_data()
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    let data = blob.data();
+    if data.len() > 4 * 1024 * 1024 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Ok((mime, data.to_vec()))
+}
+
+pub async fn resource(
+    State(root): State<Arc<PathBuf>>,
+    RoutePath(name): RoutePath<String>,
+    Query(query): Query<ArticleQuery>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if query.path.is_empty() || query.path.len() > 2048 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let permit = OPEN_LIMIT
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let (mime, bytes) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        with_reader(&root, &name, persistent_mode(), |archive| {
+            read_raster(archive, &query.path)
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime.as_str()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 #[cfg(test)]
@@ -226,6 +290,19 @@ mod tests {
             .unwrap();
             assert!(article.html.contains("FIXTURE-D05B-PORTADA"));
         }
+    }
+
+    #[test]
+    fn resource_rejects_active_content() {
+        assert!(raster_mime("image/png"));
+        assert!(!raster_mime("image/svg+xml"));
+        assert!(!raster_mime("text/html"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/zim");
+        let archive = open(&root, "fixture_d05b.zim").unwrap();
+        assert!(matches!(
+            read_raster(&archive, "A/Portada"),
+            Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+        ));
     }
 
     #[test]

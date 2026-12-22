@@ -303,6 +303,13 @@
       <section id="view-cuestionarios" class="view-section view-hidden">
         <div class="section-title">🧠 Cuestionarios</div>
         <p class="quiz-intro">Elige una actividad, responde a tu ritmo y recibe el resultado al terminar.</p>
+        <details id="quiz-historial">
+          <summary>Mis evaluaciones realizadas</summary>
+          <p id="quiz-historial-estado" role="status"></p>
+          <div id="quiz-historial-lista"></div>
+          <button type="button" id="quiz-historial-mas" hidden>Ver más resultados</button>
+          <button type="button" id="quiz-historial-recargar">Actualizar historial</button>
+        </details>
         <div id="quiz-catalog" class="quiz-catalog"></div>
         <div id="quiz-player" class="quiz-player" hidden></div>
       </section>

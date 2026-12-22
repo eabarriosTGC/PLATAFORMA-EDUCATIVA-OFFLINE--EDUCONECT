@@ -211,6 +211,7 @@
         // preguntas. Ahí no se toca el último intento local ni se presenta el
         // resultado como evidencia guardada, porque no lo es.
         var persistido = resultado.persistido === true;
+        if (persistido) cargarHistorial(false);
         var motivo = typeof resultado.motivo === 'string' ? resultado.motivo : '';
         // S18: si el docente no habilitó «mostrar respuestas correctas», el
         // servidor manda `detalle` vacío. Entonces se muestra el puntaje y la
@@ -255,12 +256,73 @@
         aviso.textContent = 'No se confirmó el registro. Puedes reenviar las mismas respuestas sin crear otro intento. No cierres esta página si deseas reintentar.';
       });
   }
+  var historial = document.getElementById('quiz-historial');
+  var historialLista = document.getElementById('quiz-historial-lista');
+  var historialEstado = document.getElementById('quiz-historial-estado');
+  var historialMas = document.getElementById('quiz-historial-mas');
+  var cursorHistorial = null;
+  var peticionHistorial = 0;
+  function limpiarHistorial() {
+    peticionHistorial++;
+    cursorHistorial = null;
+    if (historialLista) historialLista.replaceChildren();
+    if (historialMas) historialMas.hidden = true;
+    if (historialEstado) historialEstado.textContent = '';
+  }
+  function cargarHistorial(mas) {
+    if (!historial || !historial.open) return;
+    if (!mas) limpiarHistorial();
+    if (mas && cursorHistorial === null) return;
+    var token = typeof tokenEstudiante === 'function' ? tokenEstudiante() : '';
+    if (!token) {
+      historialEstado.textContent = 'Inicia sesión para consultar tus evaluaciones.';
+      return;
+    }
+    var solicitud = ++peticionHistorial;
+    historialMas.hidden = true;
+    historialEstado.textContent = 'Consultando historial…';
+    var ruta = '/api/usuarios/me/intentos' + (mas ? '?antes_de=' + encodeURIComponent(cursorHistorial) : '');
+    api(ruta, { headers: cabecerasSesion(), cache: 'no-store' }).then(function(data) {
+      if (solicitud !== peticionHistorial || token !== tokenEstudiante()) return;
+      if (!Array.isArray(data.intentos)) throw new Error('Historial inválido');
+      data.intentos.forEach(function(i) {
+        var fila = document.createElement('article');
+        fila.className = 'quiz-card-student';
+        var titulo = document.createElement('h3');
+        titulo.textContent = i.titulo;
+        var resultado = document.createElement('p');
+        resultado.textContent = 'Intento ' + i.numero + ' · ' + i.porcentaje + '% · ' + i.correctas + ' de ' + i.total + ' correctas';
+        var fecha = document.createElement('small');
+        fecha.textContent = i.enviado_en;
+        fila.append(titulo, resultado, fecha);
+        historialLista.appendChild(fila);
+      });
+      cursorHistorial = data.siguiente == null ? null : data.siguiente;
+      historialMas.hidden = cursorHistorial === null;
+      historialEstado.textContent = historialLista.children.length ? historialLista.children.length + ' intentos mostrados' : 'Todavía no tienes evaluaciones registradas.';
+    }).catch(function() {
+      if (solicitud !== peticionHistorial || token !== tokenEstudiante()) return;
+      historialEstado.textContent = 'No se pudo consultar el historial. Comprueba tu sesión y conexión al nodo.';
+      historialMas.hidden = cursorHistorial === null;
+    });
+  }
+  if (historial) {
+    historial.addEventListener('toggle', function() {
+      if (historial.open) cargarHistorial(false);
+      else limpiarHistorial();
+    });
+    historialMas.onclick = function() { cargarHistorial(true); };
+    document.getElementById('quiz-historial-recargar').onclick = function() { cargarHistorial(false); };
+  }
+
   var sesionObservada = typeof tokenEstudiante === 'function' ? tokenEstudiante() : '';
   if (typeof onStateChange === 'function') {
     onStateChange(function () {
       var actual = typeof tokenEstudiante === 'function' ? tokenEstudiante() : '';
       if (actual !== sesionObservada) {
         sesionObservada = actual;
+        limpiarHistorial();
+        if (historial) historial.open = false;
         player.innerHTML = '';
         mostrarCatalogo();
       }

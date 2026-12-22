@@ -2670,30 +2670,14 @@ fn scan_modulos_dir(dir_path: &std::path::Path, is_phet: bool) -> Vec<ModuloInfo
             continue;
         }
 
-        // Buscar index.html dentro del directorio
+        // ServeDir resuelve la URL del catálogo mediante index.html.
+        // Un HTML auxiliar no convierte al directorio en un módulo navegable.
         let index_path = path.join("index.html");
-        let _html_path = if index_path.exists() {
-            index_path
-        } else {
-            // Buscar cualquier .html
-            match std::fs::read_dir(&path) {
-                Ok(entries) => {
-                    let html_file = entries.flatten().find(|e| {
-                        e.path()
-                            .extension()
-                            .map(|ext| ext == "html")
-                            .unwrap_or(false)
-                    });
-                    match html_file {
-                        Some(f) => f.path(),
-                        None => continue,
-                    }
-                }
-                Err(_) => continue,
-            }
-        };
+        if !index_path.is_file() {
+            continue;
+        }
 
-        let html_content = match std::fs::read_to_string(&_html_path) {
+        let html_content = match std::fs::read_to_string(&index_path) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -7459,5 +7443,36 @@ mod http_autorizacion {
         assert_eq!(como_json(&cuerpo)["error"], MSG_CAMBIADA);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod dev5_catalogo_tests {
+    use super::*;
+
+    #[test]
+    fn catalogo_exige_index_servible() {
+        let raiz = std::env::temp_dir().join(format!(
+            "educonect-dev5-catalogo-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        for nombre in ["valido", "auxiliar", "index-directorio"] {
+            std::fs::create_dir_all(raiz.join(nombre)).unwrap();
+        }
+        std::fs::write(
+            raiz.join("valido/index.html"),
+            "<title>Recurso válido</title>",
+        )
+        .unwrap();
+        std::fs::write(raiz.join("auxiliar/ayuda.html"), "<title>Ayuda</title>").unwrap();
+        std::fs::create_dir(raiz.join("index-directorio/index.html")).unwrap();
+
+        for phet in [false, true] {
+            let modulos = scan_modulos_dir(&raiz, phet);
+            assert_eq!(modulos.len(), 1);
+            assert_eq!(modulos[0].id, "valido");
+        }
+        std::fs::remove_dir_all(raiz).unwrap();
     }
 }

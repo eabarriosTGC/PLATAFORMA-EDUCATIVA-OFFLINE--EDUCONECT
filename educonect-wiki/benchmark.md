@@ -18,3 +18,13 @@ Esta sonda mide únicamente HTTP de inventario, no Wikipedia. Ejecutar calentami
 
 ## Seguridad
 Origen separado, sin proxy de artículos bajo el origen educativo, sin credenciales compartidas, biblioteca solo lectura. Verificar cookies, CORS, almacenamiento y enlaces con navegador real antes de integración. No declarar H3 cerrado por separación de puerto solamente.
+
+## Sonda de artículos DEV6-002b
+Ejecutar el servicio con `--features zim` y WIKI_ZIM_DIR apuntando a tests/fixtures/zim. Desde el generador de carga:
+
+```sh
+python3 benchmark.py http://127.0.0.1:8090/api/library/fixture_d05b.zim/article --mode fixture --users 30 --seconds 60
+python3 benchmark.py http://127.0.0.1:8090/api/library/fixture_d05b.zim/article --mode fixture --users 30 --seconds 300
+```
+
+La sonda selecciona cuatro artículos reproducibles y valida sus marcadores. Distingue errores HTTP (incluido 503 por saturación) de errores de contenido/transporte. Las latencias corresponden solo a solicitudes exitosas. No mide imágenes, búsqueda, RAM ni CPU; no representa una Wikipedia completa. Conservar esta línea base antes de reutilizar lectores. No se han ejecutado mediciones todavía.

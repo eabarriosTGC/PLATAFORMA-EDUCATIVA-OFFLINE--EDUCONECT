@@ -2,7 +2,7 @@
 // Cachea contenido offline para que funcione aunque el RPi esté ocupado
 // Estrategia: Cache First para assets, Network First para API
 
-const CACHE_NAME = 'educonect-v2';
+const CACHE_NAME = 'educonect-v3';
 const CACHE_ACL = [
   '/',
   '/diccionario/',
@@ -38,7 +38,7 @@ self.addEventListener('activate', (event) => {
       const keys = await caches.keys();
       await Promise.all(
         keys
-          .filter((key) => key !== CACHE_NAME)
+          .filter((key) => key.startsWith('educonect-') && key !== CACHE_NAME)
           .map((key) => caches.delete(key))
       );
       // Tomar control de todas las pestañas abiertas
@@ -52,6 +52,16 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   const path = url.pathname;
 
+  // Never cache credentials, mutations or private API responses.
+  if (url.origin !== self.location.origin) return;
+  if (event.request.method !== 'GET' || event.request.headers.has('Authorization') ||
+      path === '/api' || path.startsWith('/api/') ||
+      path === '/admin' || path.startsWith('/admin/') ||
+      path === '/profesor' || path.startsWith('/profesor/')) {
+    event.respondWith(networkOnly(event.request));
+    return;
+  }
+
   // 1. Assets estáticos (excepto /static/ JS que debe ser fresco) → Cache First
   if (path.startsWith('/static/')) {
     event.respondWith(networkFirst(event.request));
@@ -59,12 +69,6 @@ self.addEventListener('fetch', (event) => {
   }
   if (esAssetEstatico(path)) {
     event.respondWith(cacheFirst(event.request));
-    return;
-  }
-
-  // 2. API REST → Network First con fallback a caché
-  if (path.startsWith('/api/')) {
-    event.respondWith(networkFirst(event.request));
     return;
   }
 
@@ -96,8 +100,18 @@ self.addEventListener('fetch', (event) => {
 
 // ── ESTRATEGIAS ─────────────────────────────────────────────────────
 
+async function networkOnly(request) {
+  try {
+    return await fetch(request, { cache: 'no-store' });
+  } catch (_) {
+    return new Response(JSON.stringify({ error: 'Sin conexión al nodo', offline: true }), {
+      status: 503, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
+    });
+  }
+}
+
 async function cacheFirst(request) {
-  const cached = await caches.match(request);
+  const cached = await (await caches.open(CACHE_NAME)).match(request);
   if (cached) return cached;
 
   try {
@@ -111,7 +125,7 @@ async function cacheFirst(request) {
   } catch (err) {
     // Si falla la red y no hay caché, devolver página offline
     if (request.destination === 'document') {
-      return caches.match('/');
+      return (await caches.open(CACHE_NAME)).match('/');
     }
     return new Response('Offline', { status: 503 });
   }
@@ -126,7 +140,7 @@ async function networkFirst(request) {
     }
     return response;
   } catch (err) {
-    const cached = await caches.match(request);
+    const cached = await (await caches.open(CACHE_NAME)).match(request);
     if (cached) return cached;
     return new Response(
       JSON.stringify({ error: 'Sin conexión', offline: true }),

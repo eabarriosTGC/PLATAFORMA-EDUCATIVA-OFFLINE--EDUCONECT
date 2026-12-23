@@ -68,6 +68,28 @@ async fn library(State(root): State<Arc<PathBuf>>) -> Result<Json<Vec<Archive>>,
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
+#[derive(Serialize)]
+struct Storage {
+    total_bytes: u64,
+    free_bytes: u64,
+    available_bytes: u64,
+}
+
+async fn storage(State(root): State<Arc<PathBuf>>) -> Result<impl IntoResponse, StatusCode> {
+    let stats = tokio::task::spawn_blocking(move || fs2::statvfs(root.as_path()))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(Storage {
+            total_bytes: stats.total_space(),
+            free_bytes: stats.free_space(),
+            available_bytes: stats.available_space(),
+        }),
+    ))
+}
+
 async fn home() -> impl IntoResponse {
     (
         [
@@ -103,7 +125,8 @@ fn app(root: PathBuf) -> Router {
         .route("/assets/wiki.js", get(script))
         .route("/assets/wiki.css", get(stylesheet))
         .route("/health", get(health))
-        .route("/api/library", get(library));
+        .route("/api/library", get(library))
+        .route("/api/storage", get(storage));
     #[cfg(feature = "zim")]
     let router = router
         .route("/api/library/{name}/metadata", get(reader::metadata))
@@ -145,6 +168,27 @@ mod tests {
         http::Request,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn storage_reports_capacity_without_paths() {
+        let response = app(std::env::temp_dir())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/storage")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let total = json["total_bytes"].as_u64().unwrap();
+        let free = json["free_bytes"].as_u64().unwrap();
+        let available = json["available_bytes"].as_u64().unwrap();
+        assert!(total > 0 && available <= free && free <= total);
+        assert_eq!(json.as_object().unwrap().len(), 3);
+    }
 
     #[tokio::test]
     async fn home_serves_local_assets_and_csp() {

@@ -38,8 +38,31 @@ function link() {
   $("open").removeAttribute("href");
   if (valid) $("open").href = "/content/" + encodeURIComponent($("archive").value) + "/" + path.split("/").map(encodeURIComponent).join("/");
 }
+async function refreshStorage(seq) {
+  $("disk-total").textContent = $("disk-free").textContent = "—";
+  $("disk-meter").hidden = true;
+  $("disk-status").textContent = "Consultando almacenamiento…";
+  try {
+    const d = await get("/api/storage");
+    if (seq !== generation) return;
+    const values = [d.total_bytes, d.free_bytes, d.available_bytes];
+    if (!values.every(n => Number.isSafeInteger(n) && n >= 0) ||
+        !d.total_bytes || d.available_bytes > d.free_bytes || d.free_bytes > d.total_bytes) {
+      throw new Error("Capacidad inválida");
+    }
+    $("disk-total").textContent = format(d.total_bytes);
+    $("disk-free").textContent = format(d.available_bytes);
+    $("disk-meter").value = 100 * (1 - d.free_bytes / d.total_bytes);
+    $("disk-meter").hidden = false;
+    $("disk-status").textContent = d.available_bytes < 64 * 1048576 ?
+      "Espacio disponible inferior a la reserva de importación." : "Capacidad consultada.";
+  } catch (e) {
+    if (seq === generation) $("disk-status").textContent = "Almacenamiento no disponible: " + e.message;
+  }
+}
 async function refresh() {
   const seq = ++generation;
+  void refreshStorage(seq);
   ready = false; archives = []; render(); link();
   $("archive").replaceChildren();
   $("count").textContent = $("size").textContent = "—";

@@ -56,3 +56,27 @@ jobs:
             wait "$pid" || true
             trap - EXIT
           done
+      - name: Inspect resolved ZIM search bindings
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable metadata --format-version 1 > /tmp/wiki-metadata.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          packages = json.load(open('/tmp/wiki-metadata.json'))['packages']
+          for package in packages:
+              if package['name'] == 'zim-rs':
+                  print(package['name'], package['version'], package.get('repository'))
+                  root = Path(package['manifest_path']).parent
+                  for source in sorted((root / 'src').rglob('*.rs')):
+                      print(f'--- {source.relative_to(root)} ---')
+                      for number, line in enumerate(source.read_text().splitlines(), 1):
+                          if any(word in line.lower() for word in ('search', 'suggest', 'bytitle', 'by_title', 'index', 'pub mod')):
+                              print(f'{number}: {line}')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wiki-resolved-lockfile
+          path: educonect-wiki/Cargo.lock
+          if-no-files-found: error

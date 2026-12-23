@@ -24,6 +24,7 @@ jobs:
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --all-targets -- -D warnings
       - run: cargo +stable test
+      - run: python -m unittest test_library_admin
       - run: cargo +stable build --release
   wiki-zim:
     runs-on: ubuntu-latest

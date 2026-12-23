@@ -1,4 +1,10 @@
-use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
+use axum::{
+    extract::State,
+    http::{header, StatusCode},
+    response::IntoResponse,
+    routing::get,
+    Json, Router,
+};
 use serde::Serialize;
 #[cfg(feature = "zim")]
 mod reader;
@@ -62,8 +68,40 @@ async fn library(State(root): State<Arc<PathBuf>>) -> Result<Json<Vec<Archive>>,
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
+async fn home() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            ),
+        ],
+        include_str!("../static/index.html"),
+    )
+}
+
+async fn script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../static/wiki.js"),
+    )
+}
+
+async fn stylesheet() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../static/wiki.css"),
+    )
+}
+
 fn app(root: PathBuf) -> Router {
     let router = Router::new()
+        .route("/", get(home))
+        .route("/assets/wiki.js", get(script))
+        .route("/assets/wiki.css", get(stylesheet))
         .route("/health", get(health))
         .route("/api/library", get(library));
     #[cfg(feature = "zim")]
@@ -107,6 +145,21 @@ mod tests {
         http::Request,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn home_serves_local_assets_and_csp() {
+        let response = app(PathBuf::from("missing"))
+            .oneshot(Request::new(Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("script-src 'self'"));
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("/assets/wiki.js"));
+    }
 
     #[tokio::test]
     async fn health_does_not_claim_reader_is_ready() {

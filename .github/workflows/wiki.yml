@@ -24,4 +24,60 @@ jobs:
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --all-targets -- -D warnings
       - run: cargo +stable test
+      - run: python -m unittest test_library_admin
       - run: cargo +stable build --release
+  wiki-zim:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: educonect-wiki
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libzim-dev libxapian-dev libicu-dev pkg-config
+      - run: rustup toolchain install stable --component rustfmt --component clippy
+      - run: cargo +stable fmt --check
+      - run: cargo +stable clippy --features zim --all-targets -- -D warnings
+      - run: bash ../tests/docker/verificar-fixture-zim.sh
+      - run: cargo +stable test --features zim
+      - run: cargo +stable build --release --features zim
+      - name: Smoke benchmark baseline and persistent
+        shell: bash
+        run: |
+          set -euo pipefail
+          for mode in baseline persistent; do
+            WIKI_READER_MODE="$mode" WIKI_ZIM_DIR=../tests/fixtures/zim target/release/educonect-wiki &
+            pid=$!
+            trap 'kill "$pid" 2>/dev/null || true' EXIT
+            for i in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:8090/health; then break; fi
+              sleep 1
+            done
+            python3 benchmark.py http://127.0.0.1:8090/api/library/fixture_d05b.zim/article --mode fixture --users 1 --seconds 5
+            kill "$pid"
+            wait "$pid" || true
+            trap - EXIT
+          done
+      - name: Inspect resolved ZIM search bindings
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable metadata --format-version 1 > /tmp/wiki-metadata.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          packages = json.load(open('/tmp/wiki-metadata.json'))['packages']
+          for package in packages:
+              if package['name'] == 'zim-rs':
+                  print(package['name'], package['version'], package.get('repository'))
+                  root = Path(package['manifest_path']).parent
+                  for source in sorted((root / 'src').rglob('*.rs')):
+                      print(f'--- {source.relative_to(root)} ---')
+                      for number, line in enumerate(source.read_text().splitlines(), 1):
+                          if any(word in line.lower() for word in ('search', 'suggest', 'bytitle', 'by_title', 'index', 'pub mod')):
+                              print(f'{number}: {line}')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wiki-resolved-lockfile
+          path: educonect-wiki/Cargo.lock
+          if-no-files-found: error

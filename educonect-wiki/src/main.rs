@@ -1,5 +1,13 @@
-use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
+use axum::{
+    extract::State,
+    http::{header, StatusCode},
+    response::IntoResponse,
+    routing::get,
+    Json, Router,
+};
 use serde::Serialize;
+#[cfg(feature = "zim")]
+mod reader;
 use std::{
     io,
     net::SocketAddr,
@@ -44,7 +52,11 @@ fn scan(root: &Path) -> io::Result<Vec<Archive>> {
 async fn health() -> Json<Health> {
     Json(Health {
         status: "ok",
-        reader: "not_implemented",
+        reader: if cfg!(feature = "zim") {
+            "article_json"
+        } else {
+            "not_implemented"
+        },
     })
 }
 
@@ -56,11 +68,72 @@ async fn library(State(root): State<Arc<PathBuf>>) -> Result<Json<Vec<Archive>>,
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
+#[derive(Serialize)]
+struct Storage {
+    total_bytes: u64,
+    free_bytes: u64,
+    available_bytes: u64,
+}
+
+async fn storage(State(root): State<Arc<PathBuf>>) -> Result<impl IntoResponse, StatusCode> {
+    let stats = tokio::task::spawn_blocking(move || fs2::statvfs(root.as_path()))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(Storage {
+            total_bytes: stats.total_space(),
+            free_bytes: stats.free_space(),
+            available_bytes: stats.available_space(),
+        }),
+    ))
+}
+
+async fn home() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            ),
+        ],
+        include_str!("../static/index.html"),
+    )
+}
+
+async fn script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../static/wiki.js"),
+    )
+}
+
+async fn stylesheet() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../static/wiki.css"),
+    )
+}
+
 fn app(root: PathBuf) -> Router {
-    Router::new()
+    let router = Router::new()
+        .route("/", get(home))
+        .route("/assets/wiki.js", get(script))
+        .route("/assets/wiki.css", get(stylesheet))
         .route("/health", get(health))
         .route("/api/library", get(library))
-        .with_state(Arc::new(root))
+        .route("/api/storage", get(storage));
+    #[cfg(feature = "zim")]
+    let router = router
+        .route("/api/library/{name}/metadata", get(reader::metadata))
+        .route("/api/library/{name}/article", get(reader::article))
+        .route("/api/library/{name}/resource", get(reader::resource))
+        .route("/content/{name}/{*path}", get(reader::document));
+    router.with_state(Arc::new(root))
 }
 
 #[tokio::main]
@@ -97,6 +170,42 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
+    async fn storage_reports_capacity_without_paths() {
+        let response = app(std::env::temp_dir())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/storage")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let total = json["total_bytes"].as_u64().unwrap();
+        let free = json["free_bytes"].as_u64().unwrap();
+        let available = json["available_bytes"].as_u64().unwrap();
+        assert!(total > 0 && available <= free && free <= total);
+        assert_eq!(json.as_object().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn home_serves_local_assets_and_csp() {
+        let response = app(PathBuf::from("missing"))
+            .oneshot(Request::new(Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("script-src 'self'"));
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("/assets/wiki.js"));
+    }
+
+    #[tokio::test]
     async fn health_does_not_claim_reader_is_ready() {
         let response = app(PathBuf::from("missing"))
             .oneshot(
@@ -110,7 +219,14 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["reader"], "not_implemented");
+        assert_eq!(
+            json["reader"],
+            if cfg!(feature = "zim") {
+                "article_json"
+            } else {
+                "not_implemented"
+            }
+        );
     }
 
     #[tokio::test]
